@@ -534,6 +534,7 @@ func ChannelEscape(ch chan *Value, value *Value) { ch <- value }
 		ssaFunction := ssaFuncForTypesFunc(ssaResult, function)
 		fact := buildCompleteProtocolSummaryFact(
 			pass,
+			ssaResult,
 			function,
 			ssaFunction,
 			map[string]bool{objectKey(function): true},

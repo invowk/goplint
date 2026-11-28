@@ -17,7 +17,7 @@ func (s *Service) Validate() error {
 
 // NewService should not be flagged: method-value invocation validates the
 // returned type before returning.
-func NewService(name string) (*Service, error) { // want `parameter "name" of constructorvalidates_method_value\.NewService uses primitive type string`
+func NewService(name string) (*Service, error) { // want NewService:"protocol-summary:v5:constructorvalidates_method_value:constructorvalidates_method_value.NewService:1" `parameter "name" of constructorvalidates_method_value\.NewService uses primitive type string`
 	svc := &Service{name: name}
 	validateFn := svc.Validate
 	if err := validateFn(); err != nil {
@@ -28,7 +28,7 @@ func NewService(name string) (*Service, error) { // want `parameter "name" of co
 
 // NewServiceAlias should also not be flagged when the method value call goes
 // through an alias variable.
-func NewServiceAlias(name string) (*Service, error) { // want `parameter "name" of constructorvalidates_method_value\.NewServiceAlias uses primitive type string`
+func NewServiceAlias(name string) (*Service, error) { // want NewServiceAlias:"protocol-summary:v5:constructorvalidates_method_value:constructorvalidates_method_value.NewServiceAlias:1" `parameter "name" of constructorvalidates_method_value\.NewServiceAlias uses primitive type string`
 	svc := &Service{name: name}
 	validateFn := svc.Validate
 	alias := validateFn

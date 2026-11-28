@@ -159,24 +159,6 @@ func TestProtocolRedBaselineMetaContracts(t *testing.T) {
 				"attributedGoTestFailures",
 			},
 		},
-		{
-			name: "aggregate-gate-vacuity",
-			path: "../testdata/gates/soundness-v1.json",
-			fragments: []string{
-				`"checks"`,
-				`"non_vacuity_markers"`,
-				`"required_ci_triggers"`,
-			},
-		},
-		{
-			name: "completion-proof-not-reproducible",
-			path: "../internal/cleantreeevidence/materialize.go",
-			fragments: []string{
-				`"GIT_INDEX_FILE"`,
-				`"write-tree"`,
-				`"commit-tree"`,
-			},
-		},
 	}
 	for _, contract := range artifactContracts {
 		t.Run(contract.name, func(t *testing.T) {

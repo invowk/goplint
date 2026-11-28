@@ -110,6 +110,10 @@ func TestProtocolInconclusivePolicyRejectsMutations(t *testing.T) {
 	}
 }
 
+type semanticCoverageCatalog struct {
+	Rules []semanticCoverageRule `json:"rules"`
+}
+
 func loadInconclusivePolicyCatalog(t *testing.T) semanticCoverageCatalog {
 	t.Helper()
 	data, err := os.ReadFile("../spec/semantic-rules.v1.json")

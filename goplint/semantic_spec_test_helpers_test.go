@@ -4,6 +4,7 @@ package goplint
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
@@ -11,11 +12,20 @@ import (
 )
 
 type analysisErrorCollector struct {
+	mu     sync.Mutex
 	errors []string
 }
 
 func (c *analysisErrorCollector) Errorf(format string, args ...any) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.errors = append(c.errors, fmt.Sprintf(format, args...))
+}
+
+func (c *analysisErrorCollector) errorList() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.errors...)
 }
 
 func mustLoadSemanticRuleCatalog(t *testing.T) semanticRuleCatalog {
@@ -42,5 +52,5 @@ func collectDiagnosticsForPackages(t *testing.T, analyzer *analysis.Analyzer, pk
 		}
 		diagnostics = append(diagnostics, result.Diagnostics...)
 	}
-	return diagnostics, collector.errors, results
+	return diagnostics, collector.errorList(), results
 }

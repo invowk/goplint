@@ -148,8 +148,9 @@ func (cfgSSAConstraintsFeasibilityBackend) Check(query cfgFeasibilityQuery) cfgF
 		return cfgFeasibilityDecision{Result: cfgFeasibilityResultUnknown, Reason: cfgFeasibilityReasonTimeout}
 	}
 
-	formula, expired := extractSSAConstraintsForWitnessRecordWithControl(
+	formula, expired := extractSSAConstraintsForWitnessRecordWithSSAControl(
 		query.Pass,
+		query.SSAResult,
 		query.CFG,
 		query.Witness,
 		query.Deadline,
@@ -387,8 +388,9 @@ func checkSSAConstraintEvidenceWithDigests(
 	if expired || evidence.FormatVersion != cfgSSAConstraintEvidenceVersion {
 		return false, expired, "", ""
 	}
-	formula, expired := extractSSAConstraintsForWitnessRecordWithControl(
+	formula, expired := extractSSAConstraintsForWitnessRecordWithSSAControl(
 		query.Pass,
+		query.SSAResult,
 		query.CFG,
 		query.Witness,
 		query.Deadline,

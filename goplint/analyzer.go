@@ -188,7 +188,7 @@ func collectNamedTypes(pass *analysis.Pass, node *ast.GenDecl, out *[]namedTypeI
 		if !ok {
 			continue
 		}
-		if hasIgnoreDirective(node.Doc, ts.Doc) {
+		if hasIgnoreDirective(node.Doc, ts.Doc) || hasIgnoreDirective(nil, ts.Comment) {
 			continue
 		}
 
@@ -236,7 +236,13 @@ func collectExportedStructs(pass *analysis.Pass, node *ast.GenDecl, out *[]expor
 		if !ok {
 			continue
 		}
-		if hasIgnoreDirective(node.Doc, ts.Doc) {
+		if hasIgnoreDirective(node.Doc, ts.Doc) || hasIgnoreDirective(nil, ts.Comment) {
+			continue
+		}
+
+		// Skip type aliases (e.g., type Alias = struct{ ... }) since Go
+		// does not permit methods or distinct constructors on them.
+		if ts.Assign.IsValid() {
 			continue
 		}
 
@@ -269,21 +275,30 @@ func trackMethods(pass *analysis.Pass, fn *ast.FuncDecl, seen map[string]*method
 	if fn.Recv == nil || len(fn.Recv.List) == 0 {
 		return
 	}
-	recvName := receiverTypeName(fn.Recv.List[0].Type)
-	if recvName == "" {
-		return
-	}
 
 	info := &methodInfo{}
+	recvName := ""
 
-	// Resolve the method's type signature via the type checker for
-	// accurate parameter and result type information.
-	obj := pass.TypesInfo.Defs[fn.Name]
-	if obj != nil {
+	// Resolve receiver and signature through go/types so methods declared on
+	// type aliases map onto the canonical target type name.
+	if obj := pass.TypesInfo.Defs[fn.Name]; obj != nil {
 		if sig, ok := obj.Type().(*types.Signature); ok {
 			info.paramCount = sig.Params().Len()
 			info.resultTypes = formatResultTypes(sig.Results())
+			if sig.Recv() != nil {
+				if named := unwrapNamedType(sig.Recv().Type(), true); named != nil {
+					if pass.Pkg == nil || named.Obj().Pkg() == pass.Pkg {
+						recvName = named.Obj().Name()
+					}
+				}
+			}
 		}
+	}
+	if recvName == "" {
+		recvName = receiverTypeName(fn.Recv.List[0].Type)
+	}
+	if recvName == "" {
+		return
 	}
 
 	seen[recvName+"."+fn.Name.Name] = info
@@ -298,7 +313,7 @@ func formatResultTypes(results *types.Tuple) string {
 	}
 	parts := make([]string, results.Len())
 	for i := range results.Len() {
-		parts[i] = types.TypeString(results.At(i).Type(), nil)
+		parts[i] = types.TypeString(types.Unalias(results.At(i).Type()), nil)
 	}
 	return strings.Join(parts, ",")
 }
@@ -437,8 +452,9 @@ func reportMissingConstructors(pass *analysis.Pass, structs []exportedStructInfo
 		}
 
 		// Skip error types — they are typically constructed via struct
-		// literals, not constructor functions.
-		if strings.HasSuffix(s.name, "Error") || methods[s.name+".Error"] != nil {
+		// literals, not constructor functions. Include promoted Error() methods
+		// from embedded error structs via type-checked method sets.
+		if strings.HasSuffix(s.name, "Error") || hasErrorMethodInfo(pass, s.name, methods) {
 			continue
 		}
 
@@ -456,6 +472,39 @@ func reportMissingConstructors(pass *analysis.Pass, structs []exportedStructInfo
 
 		reportDiagnostic(pass, s.pos, CategoryMissingConstructor, findingID, msg)
 	}
+}
+
+func lookupStructMethodInfo(pass *analysis.Pass, typeName, methodName string, methods map[string]*methodInfo) *methodInfo {
+	if mi := methods[typeName+"."+methodName]; mi != nil {
+		return mi
+	}
+	if pass == nil || pass.Pkg == nil {
+		return nil
+	}
+	obj := pass.Pkg.Scope().Lookup(typeName)
+	if obj == nil {
+		return nil
+	}
+	named := unwrapNamedType(obj.Type(), false)
+	if named == nil {
+		return nil
+	}
+	for _, mset := range []*types.MethodSet{types.NewMethodSet(named), types.NewMethodSet(types.NewPointer(named))} {
+		if sel := mset.Lookup(pass.Pkg, methodName); sel != nil {
+			if sig, ok := sel.Type().(*types.Signature); ok {
+				return &methodInfo{
+					paramCount:  sig.Params().Len(),
+					resultTypes: formatResultTypes(sig.Results()),
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func hasErrorMethodInfo(pass *analysis.Pass, typeName string, methods map[string]*methodInfo) bool {
+	mi := lookupStructMethodInfo(pass, typeName, "Error", methods)
+	return mi != nil && mi.paramCount == 0 && mi.resultTypes == expectedStringerSig
 }
 
 // findConstructorForStruct searches the constructor map for a function
@@ -551,71 +600,16 @@ func reportOverdueExceptions(pass *analysis.Pass, cfg *ExceptionConfig, state *f
 	}
 
 	pos := pass.Files[0].Package
-	reportOverdueReviewDate(
-		pass,
-		pos,
-		state,
-		"settings.exception_review_after",
-		cfg.Settings.ExceptionReviewAfter,
-		cfg.Settings.ExceptionReviewBlockedBy,
-		true,
-	)
-
-	for _, exc := range cfg.Exceptions {
-		reportOverdueReviewDate(pass, pos, state, exc.Pattern, exc.ReviewAfter, exc.BlockedBy, false)
-	}
-}
-
-func reportOverdueReviewDate(
-	pass *analysis.Pass,
-	pos token.Pos,
-	state *flagState,
-	subject string,
-	reviewAfter string,
-	blockedBy string,
-	settingsReview bool,
-) {
-	if reviewAfter == "" {
-		return
-	}
-	reviewDate, err := time.Parse("2006-01-02", reviewAfter)
-	if err != nil {
-		msg := reviewDateInvalidMessage(subject, reviewAfter, err, settingsReview)
-		findingID := PackageScopedFindingID(pass, CategoryOverdueReview, subject, "invalid-date")
-		if !shouldReportOverdueReviewFinding(state, findingID) {
-			return
+	for _, res := range evaluateExceptionReviewDates(cfg, time.Now()) {
+		var findingID string
+		if res.invalidDate {
+			findingID = PackageScopedFindingID(pass, CategoryOverdueReview, res.finding.Subject, "invalid-date")
+		} else {
+			findingID = PackageScopedFindingID(pass, CategoryOverdueReview, res.finding.Subject)
 		}
-		reportDiagnostic(pass, pos, CategoryOverdueReview, findingID, msg)
-		return
+		if !shouldReportOverdueReviewFinding(state, findingID) {
+			continue
+		}
+		reportDiagnostic(pass, pos, CategoryOverdueReview, findingID, res.finding.Message)
 	}
-	if !time.Now().After(reviewDate) {
-		return
-	}
-	msg := reviewDateOverdueMessage(subject, reviewAfter, settingsReview)
-	if blockedBy != "" {
-		msg += fmt.Sprintf(" (blocked by: %s)", blockedBy)
-	}
-	findingID := PackageScopedFindingID(pass, CategoryOverdueReview, subject)
-	if !shouldReportOverdueReviewFinding(state, findingID) {
-		return
-	}
-	reportDiagnostic(pass, pos, CategoryOverdueReview, findingID, msg)
-}
-
-func reviewDateInvalidMessage(subject string, reviewAfter string, err error, settingsReview bool) string {
-	if settingsReview {
-		return fmt.Sprintf(
-			"exception review %q has invalid review_after date %q: %v",
-			subject, reviewAfter, err)
-	}
-	return fmt.Sprintf(
-		"exception pattern %q has invalid review_after date %q: %v",
-		subject, reviewAfter, err)
-}
-
-func reviewDateOverdueMessage(subject string, reviewAfter string, settingsReview bool) string {
-	if settingsReview {
-		return fmt.Sprintf("exception review %q is past its review date %s", subject, reviewAfter)
-	}
-	return fmt.Sprintf("exception pattern %q is past its review date %s", subject, reviewAfter)
 }

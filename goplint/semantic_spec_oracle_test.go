@@ -4,6 +4,7 @@ package goplint
 
 import (
 	"cmp"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -251,12 +252,26 @@ func collectSemanticOracleCategoryHits(t *testing.T, rule semanticRuleSpec, cate
 
 func configureSemanticOracleRun(t *testing.T, analyzer *analysis.Analyzer, rule semanticRuleSpec, category, fixture string) {
 	t.Helper()
+	if err := configureSemanticOracleRunErr(analyzer, rule, category, fixture); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func configureSemanticOracleRunErr(analyzer *analysis.Analyzer, rule semanticRuleSpec, category, fixture string) error {
+	setFlagErr := func(name, value string) error {
+		if err := analyzer.Flags.Set(name, value); err != nil {
+			return fmt.Errorf("failed to set flag %q to %q: %w", name, value, err)
+		}
+		return nil
+	}
 
 	// Keep production diagnostics scoped to the oracle fixture. Imported
 	// packages still execute the analyzer's fact-export-only path, so
 	// cross-package protocol evidence remains available without recursively
 	// auditing unrelated standard-library and support dependencies.
-	setFlag(t, analyzer, "include-packages", fixture)
+	if err := setFlagErr("include-packages", fixture); err != nil {
+		return err
+	}
 
 	for _, flagName := range rule.EnabledByFlags {
 		// Primitive and directive validation are always-on analyzer behavior.
@@ -266,32 +281,45 @@ func configureSemanticOracleRun(t *testing.T, analyzer *analysis.Analyzer, rule 
 		if flagName == "check-all" {
 			continue
 		}
-		setFlag(t, analyzer, flagName, "true")
+		if err := setFlagErr(flagName, "true"); err != nil {
+			return err
+		}
 	}
 	switch category {
 	case CategoryUseBeforeValidateSameBlock, CategoryUseBeforeValidateCrossBlock:
-		setFlag(t, analyzer, "check-cast-validation", "true")
-		setFlag(t, analyzer, "check-use-before-validate", "true")
+		if err := setFlagErr("check-cast-validation", "true"); err != nil {
+			return err
+		}
+		if err := setFlagErr("check-use-before-validate", "true"); err != nil {
+			return err
+		}
 	case CategoryUseBeforeValidateInconclusive:
-		setFlag(t, analyzer, "check-cast-validation", "true")
-		setFlag(t, analyzer, "check-use-before-validate", "true")
+		if err := setFlagErr("check-cast-validation", "true"); err != nil {
+			return err
+		}
+		if err := setFlagErr("check-use-before-validate", "true"); err != nil {
+			return err
+		}
 	}
 
 	switch fixture {
 	case "cfa_cast_inconclusive", "constructorvalidates_inconclusive":
-		setFlag(t, analyzer, "cfg-max-states", "1")
+		return setFlagErr("cfg-max-states", "1")
 	case "auditexceptions":
 		fixtureDir := filepath.Join(goplintPackageRootPath(), "testdata", "src", fixture)
-		setFlag(t, analyzer, "config", filepath.Join(fixtureDir, "goplint.toml"))
+		return setFlagErr("config", filepath.Join(fixtureDir, "goplint.toml"))
 	case "auditreviewdates":
 		fixtureDir := filepath.Join(goplintPackageRootPath(), "testdata", "src", fixture)
-		setFlag(t, analyzer, "config", filepath.Join(fixtureDir, "config.toml"))
+		return setFlagErr("config", filepath.Join(fixtureDir, "config.toml"))
 	case "castvalidation_suppression":
 		fixtureDir := filepath.Join(goplintPackageRootPath(), "testdata", "src", fixture)
-		setFlag(t, analyzer, "config", filepath.Join(fixtureDir, "goplint.toml"))
-		setFlag(t, analyzer, "baseline", filepath.Join(fixtureDir, "goplint-baseline.toml"))
+		if err := setFlagErr("config", filepath.Join(fixtureDir, "goplint.toml")); err != nil {
+			return err
+		}
+		return setFlagErr("baseline", filepath.Join(fixtureDir, "goplint-baseline.toml"))
 	case "use_before_validate_escape":
 	}
+	return nil
 }
 
 func collectFunctionSpans(pass *analysis.Pass) map[string][]symbolSpan {

@@ -6,5 +6,6 @@ MODULE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 cd "${MODULE_DIR}"
 echo "Checking byte-stable real-analyzer findings, facts, witnesses, summaries, and refinement evidence..."
-GOCACHE="${GOCACHE:-/tmp/go-build}" go run ./cmd/subgate-census \
-  -manifest testdata/subgates/determinism.v1.json
+go test -count=1 -timeout=5m ./goplint -run '^TestCategoryDeterminismEvidence$'
+go test -count=5 -timeout=15m ./goplint \
+  -run '^(TestRealAnalyzerDeterminismAcrossPackageFileAndScheduleOrder|TestProtocolDeterminismAcrossWorklistAndPackageOrder|TestRefinementEvidenceIsByteDeterministic)$'

@@ -16,10 +16,7 @@ import (
 //     expression statement (x.Validate()) or assigned to blank identifier
 //     (_ = x.Validate()).
 func inspectValidateUsage(pass *analysis.Pass, fn *ast.FuncDecl, cfg *ExceptionConfig, bl *BaselineConfig) {
-	if fn.Body == nil {
-		return
-	}
-	if shouldSkipFunc(fn) {
+	if fn.Body == nil || shouldSkipFunc(fn) || hasIgnoreDirective(fn.Doc, nil) {
 		return
 	}
 
@@ -57,8 +54,8 @@ func inspectValidateUsageInBody(
 			return true
 		}
 
-		// Check for x.Validate() pattern.
-		sel, ok := call.Fun.(*ast.SelectorExpr)
+		// Check for x.Validate() pattern (unwrapping parenthesized function refs).
+		sel, ok := stripParens(call.Fun).(*ast.SelectorExpr)
 		if !ok || sel.Sel.Name != validateMethodName {
 			return true
 		}
@@ -68,33 +65,35 @@ func inspectValidateUsageInBody(
 		if recvType == nil || !hasValidateMethod(recvType) {
 			return true
 		}
-
-		parent := parentMap[call]
-
-		// Check 1: Result completely discarded as a bare expression statement.
-		// Pattern: x.Validate() as a standalone statement.
-		if _, isExprStmt := parent.(*ast.ExprStmt); isExprStmt {
-			reportValidateUsageFinding(pass, call.Pos(), qualFuncName, cfg, bl,
-				"Validate() result discarded — error return is unused")
+		if hasIgnoreAtPos(pass, call.Pos()) {
 			return true
 		}
 
-		// Check 2: Error assigned to blank identifier.
-		// Pattern: _ = x.Validate()
-		if assign, isAssign := parent.(*ast.AssignStmt); isAssign {
-			if isAllBlankForValidate(assign, call) {
-				reportValidateUsageFinding(pass, call.Pos(), qualFuncName, cfg, bl,
-					"Validate() result discarded — error return is unused")
-				return true
+		var topExpr ast.Expr = call
+		parent := parentMap[call]
+		for {
+			paren, isParen := parent.(*ast.ParenExpr)
+			if !isParen {
+				break
 			}
+			topExpr = paren
+			parent = parentMap[paren]
 		}
-		// Check 3: Blank identifier in var declaration.
-		// Pattern: var _ = x.Validate()
-		if valueSpec, isValueSpec := parent.(*ast.ValueSpec); isValueSpec {
-			if isBlankValueSpecForValidate(valueSpec, call) {
+
+		switch p := parent.(type) {
+		case *ast.ExprStmt, *ast.DeferStmt, *ast.GoStmt:
+			// Result completely discarded as standalone statement, defer, or go call.
+			reportValidateUsageFinding(pass, call.Pos(), qualFuncName, cfg, bl,
+				"Validate() result discarded — error return is unused")
+		case *ast.AssignStmt:
+			if isAllBlankForValidate(p, topExpr) {
 				reportValidateUsageFinding(pass, call.Pos(), qualFuncName, cfg, bl,
 					"Validate() result discarded — error return is unused")
-				return true
+			}
+		case *ast.ValueSpec:
+			if isBlankValueSpecForValidate(p, topExpr) {
+				reportValidateUsageFinding(pass, call.Pos(), qualFuncName, cfg, bl,
+					"Validate() result discarded — error return is unused")
 			}
 		}
 
@@ -105,7 +104,7 @@ func inspectValidateUsageInBody(
 // isAllBlankForValidate reports whether the LHS of the assignment for the
 // Validate() call is a blank identifier (_). Since Validate() returns a
 // single error, we check if the corresponding LHS is blank.
-func isAllBlankForValidate(assign *ast.AssignStmt, call *ast.CallExpr) bool {
+func isAllBlankForValidate(assign *ast.AssignStmt, call ast.Expr) bool {
 	// Find which RHS position this call occupies.
 	rhsIdx := -1
 	for i, rhs := range assign.Rhs {
@@ -129,7 +128,7 @@ func isAllBlankForValidate(assign *ast.AssignStmt, call *ast.CallExpr) bool {
 
 // isBlankValueSpecForValidate reports whether a ValueSpec assigns the
 // Validate() call result to blank identifier.
-func isBlankValueSpecForValidate(valueSpec *ast.ValueSpec, call *ast.CallExpr) bool {
+func isBlankValueSpecForValidate(valueSpec *ast.ValueSpec, call ast.Expr) bool {
 	valueIdx := -1
 	for i, value := range valueSpec.Values {
 		if value == call {

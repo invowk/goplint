@@ -50,18 +50,23 @@ func StableFindingID(category string, parts ...string) string {
 func PackageScopedFindingID(pass *analysis.Pass, category string, parts ...string) string {
 	pkgPath := ""
 	pkgName := ""
+	pkgLeaf := ""
 	if pass != nil && pass.Pkg != nil {
 		pkgPath = pass.Pkg.Path()
 		pkgName = pass.Pkg.Name()
+		pkgLeaf = packageName(pass.Pkg)
 	}
 	scopedParts := make([]string, 0, len(parts)+1)
 	scopedParts = append(scopedParts, pkgPath)
 	for _, part := range parts {
-		// Human-facing analyzer names commonly begin with the package leaf
-		// (for example, "goplint.Type.Method"). The full import path above is
-		// the package identity; retaining the leaf as a second identity input
-		// makes harmless package-clause renames churn otherwise identical IDs.
-		scopedParts = append(scopedParts, strings.TrimPrefix(part, pkgName+"."))
+		// Human-facing analyzer names commonly begin with packageName(pass.Pkg)
+		// or pass.Pkg.Name(). Strip whichever matches cleanly while retaining
+		// pkgPath above as the true package identity.
+		trimmed := strings.TrimPrefix(part, pkgName+".")
+		if trimmed == part && pkgLeaf != "" {
+			trimmed = strings.TrimPrefix(part, pkgLeaf+".")
+		}
+		scopedParts = append(scopedParts, trimmed)
 	}
 	return StableFindingID(category, scopedParts...)
 }
@@ -101,6 +106,8 @@ func semanticFindingNodes(pass *analysis.Pass, pos token.Pos) (ast.Node, string,
 	ownerSpan := int(^uint(0) >> 1)
 	var site ast.Node
 	siteSpan := ownerSpan
+	var callSite *ast.CallExpr
+	callSiteSpan := ownerSpan
 	var statement ast.Node
 	statementSpan := ownerSpan
 	var fallback ast.Node
@@ -125,7 +132,7 @@ func semanticFindingNodes(pass *analysis.Pass, pos token.Pos) (ast.Node, string,
 					owner = typed
 					ownerSpan = span
 					if object := pass.TypesInfo.Defs[typed.Name]; object != nil {
-						ownerKey = semanticObjectKey(object)
+						ownerKey = semanticObjectKeyWithOrdinal(pass, typed, object)
 					} else {
 						ownerKey = packagePath + "|func:" + typed.Name.Name
 					}
@@ -140,6 +147,10 @@ func semanticFindingNodes(pass *analysis.Pass, pos token.Pos) (ast.Node, string,
 						ownerKey = packagePath + "|type:" + typed.Name.Name
 					}
 				}
+			}
+			if call, ok := node.(*ast.CallExpr); ok && span < callSiteSpan && pos == call.Pos() {
+				callSite = call
+				callSiteSpan = span
 			}
 			if isSemanticSiteNode(node) && span < siteSpan {
 				site = node
@@ -159,6 +170,9 @@ func semanticFindingNodes(pass *analysis.Pass, pos token.Pos) (ast.Node, string,
 			return true
 		})
 		break
+	}
+	if callSite != nil && (site == nil || (site.Pos() >= callSite.Fun.Pos() && site.End() <= callSite.Fun.End())) {
+		return owner, ownerKey, callSite
 	}
 	if site != nil {
 		return owner, ownerKey, site
@@ -181,6 +195,30 @@ func isSemanticSiteNode(node ast.Node) bool {
 	default:
 		return false
 	}
+}
+
+func semanticObjectKeyWithOrdinal(pass *analysis.Pass, fn *ast.FuncDecl, object types.Object) string {
+	base := semanticObjectKey(object)
+	if pass == nil || fn == nil || fn.Recv != nil || fn.Name == nil || fn.Name.Name != "init" {
+		return base
+	}
+	ordinal := 0
+	for _, file := range pass.Files {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Recv != nil || fd.Name == nil || fd.Name.Name != "init" {
+				continue
+			}
+			if fd == fn {
+				return base + "#" + strconv.Itoa(ordinal)
+			}
+			ordinal++
+		}
+	}
+	return base
 }
 
 func semanticObjectKey(object types.Object) string {

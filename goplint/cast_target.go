@@ -28,6 +28,7 @@ type castTarget struct {
 	dynamicIndexBase string
 	aliasKeys        ssaAliasSet // nil when SSA alias tracking is off
 	originExpr       ast.Expr
+	declarationExpr  ast.Expr
 	flowAliases      *ssaFlowAliasMatcher
 }
 

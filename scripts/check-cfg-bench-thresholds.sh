@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The repository full-scan target is parameterizable so a standalone goplint
 # checkout can certify against an external consumer corpus. Defaults preserve
@@ -123,7 +122,7 @@ if [[ "$PHASE" == "all" || "$PHASE" == "algorithms" ]]; then
   benchmark_pattern="^($(IFS='|'; echo "${benchmarks[*]}"))$"
   bench_output="$({
     cd "$ROOT_DIR"
-    "${SCRIPT_DIR}/soundness-go-test.sh" -run '^$' -bench "$benchmark_pattern" -benchmem -count="$samples" ./goplint
+    go test -run '^$' -bench "$benchmark_pattern" -benchmem -count="$samples" ./goplint
   })"
   echo "$bench_output"
 
@@ -192,7 +191,7 @@ if [[ "$PHASE" == "all" || "$PHASE" == "algorithms" ]]; then
   if [[ $status -eq 0 ]]; then
     (
       cd "$ROOT_DIR"
-      "${SCRIPT_DIR}/soundness-go-test.sh" -count=1 ./goplint -run '^TestEmitProtocolBenchmarkEvidence$'
+      go test -count=1 ./goplint -run '^TestEmitProtocolBenchmarkEvidence$'
     )
   fi
 fi
@@ -205,8 +204,7 @@ if [[ "$PHASE" == "all" || "$PHASE" == "full-scan" ]]; then
   make -s -C "$SCAN_ROOT" build-goplint
   scan_wall_samples=()
   scan_rss_samples=()
-  scan_observation_args=()
-  for sample in 1 2 3 4 5; do
+  for _ in 1 2 3 4 5; do
     time_file="$(mktemp)"
     set +e
     (cd "$SCAN_ROOT" && /usr/bin/time -f 'goplint-bench-time %e %M' -o "$time_file" \
@@ -232,20 +230,12 @@ if [[ "$PHASE" == "all" || "$PHASE" == "full-scan" ]]; then
     rm -f "$time_file"
     scan_wall_samples+=("$(awk -v seconds="$elapsed_seconds" 'BEGIN { printf "%.0f", seconds * 1000 }')")
     scan_rss_samples+=("$((peak_kib * 1024))")
-    scan_observation_args+=("-observation" "certification-full-scans=sample-$sample")
   done
 
   max_scan_wall="$(toml_section_value repository_full_scan max_wall_ms)"
   max_scan_bytes="$(toml_section_value repository_full_scan max_peak_bytes)"
   compare_metric repository_full_scan wall_ms "$(median_five "${scan_wall_samples[@]}")" "$max_scan_wall" || status=1
   compare_metric repository_full_scan peak_bytes "$(median_five "${scan_rss_samples[@]}")" "$max_scan_bytes" || status=1
-
-  if [[ $status -eq 0 ]]; then
-    (
-      cd "$ROOT_DIR"
-      go run ./cmd/subgate-report "${scan_observation_args[@]}"
-    )
-  fi
 fi
 
 exit "$status"

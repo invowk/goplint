@@ -22,6 +22,8 @@ const cfgSSAConstraintAlternativeLimit = 256
 
 const cfgSSAPredicateFormulaPrefix = "ssa-formula-v1:"
 
+const cfgSSAPartialPredicateFormulaPrefix = "ssa-partial-formula-v1:"
+
 type cfgSSAConstraintFormula struct {
 	alternatives [][]cfgPredicateConstraint
 	// unsupported marks alternatives as a conservative over-approximation of
@@ -60,6 +62,17 @@ func extractSSAWitnessConstraintsWithControl(
 	path []int32,
 	control protocolAnalysisControl,
 ) (cfgSSAConstraintFormula, bool) {
+	return extractSSAWitnessConstraintsWithSSAControl(pass, nil, cfg, path, control)
+}
+
+//plint:ignore -- internal SSA helper
+func extractSSAWitnessConstraintsWithSSAControl(
+	pass *analysis.Pass,
+	ssaRes *ssaResult,
+	cfg *gocfg.CFG,
+	path []int32,
+	control protocolAnalysisControl,
+) (cfgSSAConstraintFormula, bool) {
 	if feasibilityDeadlineReached(control) {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -69,7 +82,7 @@ func extractSSAWitnessConstraintsWithControl(
 	if cfg == nil || len(path) < 2 {
 		return cfgSSAConstraintFormula{alternatives: [][]cfgPredicateConstraint{{}}}, false
 	}
-	valueIndex, expired := buildCFGSSAValueIndexWithControl(pass, control)
+	valueIndex, expired := buildCFGSSAValueIndexWithSSAControl(pass, ssaRes, control)
 	if expired {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -133,6 +146,16 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 	witness cfgWitnessRecord,
 	control protocolAnalysisControl,
 ) (cfgSSAConstraintFormula, bool) {
+	return extractSSAConstraintsForWitnessRecordWithSSAControl(pass, nil, cfg, witness, control)
+}
+
+func extractSSAConstraintsForWitnessRecordWithSSAControl(
+	pass *analysis.Pass,
+	ssaRes *ssaResult,
+	cfg *gocfg.CFG,
+	witness cfgWitnessRecord,
+	control protocolAnalysisControl,
+) (cfgSSAConstraintFormula, bool) {
 	if feasibilityDeadlineReached(control) {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -140,8 +163,9 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 	if len(originPath) == 0 {
 		originPath = witness.CFGPath
 	}
-	prefix, expired := extractSSADominatingConstraintsForWitnessStartWithControl(
+	prefix, expired := extractSSADominatingConstraintsForWitnessStartWithSSAControl(
 		pass,
+		ssaRes,
 		cfg,
 		originPath,
 		control,
@@ -150,7 +174,7 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 		return prefix, expired
 	}
 	if len(witness.WitnessEdges) == 0 {
-		suffix, suffixExpired := extractSSAWitnessConstraintsWithControl(pass, cfg, witness.CFGPath, control)
+		suffix, suffixExpired := extractSSAWitnessConstraintsWithSSAControl(pass, ssaRes, cfg, witness.CFGPath, control)
 		if suffixExpired {
 			return cfgSSAConstraintFormula{}, true
 		}
@@ -184,14 +208,17 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 	return cfgSSAFormulaAndWithControl(prefix, formula, control)
 }
 
-// extractSSADominatingConstraintsForWitnessStartWithControl recovers the
+// extractSSADominatingConstraintsForWitnessStartWithSSAControl recovers the
 // mandatory control prefix that precedes a fact created inside a branch. IFDS
 // starts a cast obligation at its definition block, so those entry-to-origin
 // predicates are not part of the forward witness edges. A branch polarity is
 // admitted only when its successor dominates the origin block; this makes the
 // predicate necessary on every path that can create the tracked fact.
-func extractSSADominatingConstraintsForWitnessStartWithControl(
+//
+//plint:ignore -- internal SSA helper
+func extractSSADominatingConstraintsForWitnessStartWithSSAControl(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	cfg *gocfg.CFG,
 	path []int32,
 	control protocolAnalysisControl,
@@ -209,7 +236,7 @@ func extractSSADominatingConstraintsForWitnessStartWithControl(
 	if !ok {
 		return cfgSSAUnsupportedFormula(), false
 	}
-	valueIndex, expired := buildCFGSSAValueIndexWithControl(pass, control)
+	valueIndex, expired := buildCFGSSAValueIndexWithSSAControl(pass, ssaRes, control)
 	if expired {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -277,10 +304,18 @@ func cfgSSAFormulaFromPredicateProvenanceWithControl(
 	if feasibilityDeadlineReached(control) {
 		return cfgSSAConstraintFormula{}, true
 	}
-	if !strings.HasPrefix(provenance, cfgSSAPredicateFormulaPrefix) {
+	unsupportedPrefix := false
+	var encodedStr string
+	switch {
+	case strings.HasPrefix(provenance, cfgSSAPredicateFormulaPrefix):
+		encodedStr = strings.TrimPrefix(provenance, cfgSSAPredicateFormulaPrefix)
+	case strings.HasPrefix(provenance, cfgSSAPartialPredicateFormulaPrefix):
+		encodedStr = strings.TrimPrefix(provenance, cfgSSAPartialPredicateFormulaPrefix)
+		unsupportedPrefix = true
+	default:
 		return cfgSSAUnsupportedFormula(), false
 	}
-	encoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(provenance, cfgSSAPredicateFormulaPrefix))
+	encoded, err := base64.RawURLEncoding.DecodeString(encodedStr)
 	if err != nil {
 		return cfgSSAUnsupportedFormula(), false
 	}
@@ -293,7 +328,10 @@ func cfgSSAFormulaFromPredicateProvenanceWithControl(
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		return cfgSSAUnsupportedFormula(), false
 	}
-	formula := cfgSSAConstraintFormula{alternatives: make([][]cfgPredicateConstraint, 0, len(decoded))}
+	formula := cfgSSAConstraintFormula{
+		alternatives: make([][]cfgPredicateConstraint, 0, len(decoded)),
+		unsupported:  unsupportedPrefix,
+	}
 	for _, encodedAlternative := range decoded {
 		if feasibilityDeadlineReached(control) {
 			return cfgSSAConstraintFormula{}, true
@@ -327,6 +365,17 @@ func encodeCFGSSAPredicateFormula(formula cfgSSAConstraintFormula) string {
 	if formula.unsupported {
 		return ""
 	}
+	return encodeCFGSSAPredicateFormulaWithPrefix(formula, cfgSSAPredicateFormulaPrefix)
+}
+
+func encodeCFGSSAPartialPredicateFormula(formula cfgSSAConstraintFormula) string {
+	if !formulaHasConcreteConstraints(formula) {
+		return ""
+	}
+	return encodeCFGSSAPredicateFormulaWithPrefix(formula, cfgSSAPartialPredicateFormulaPrefix)
+}
+
+func encodeCFGSSAPredicateFormulaWithPrefix(formula cfgSSAConstraintFormula, prefix string) string {
 	formula.normalize()
 	type encodedConstraint struct {
 		Subject string `json:"subject"`
@@ -349,7 +398,16 @@ func encodeCFGSSAPredicateFormula(formula cfgSSAConstraintFormula) string {
 	if err != nil {
 		return ""
 	}
-	return cfgSSAPredicateFormulaPrefix + base64.RawURLEncoding.EncodeToString(encoded)
+	return prefix + base64.RawURLEncoding.EncodeToString(encoded)
+}
+
+func formulaHasConcreteConstraints(formula cfgSSAConstraintFormula) bool {
+	for _, alt := range formula.alternatives {
+		if len(alt) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func extractSSASwitchCasePredicate(
@@ -672,18 +730,21 @@ func cfgSSAValueKey(value ssa.Value) string {
 	return fmt.Sprintf("%s|%T|%s", parent, value, value.Name())
 }
 
-func buildCFGSSAValueIndexWithControl(
+func buildCFGSSAValueIndexWithSSAControl(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	control protocolAnalysisControl,
 ) (cfgSSAValueIndex, bool) {
 	if feasibilityDeadlineReached(control) {
 		return newCFGSSAValueIndex(), true
 	}
-	ssaResult := buildSSAForPass(pass)
+	if !ssaRes.matchesPass(pass) {
+		ssaRes = buildSSAForPass(pass)
+	}
 	if feasibilityDeadlineReached(control) {
 		return newCFGSSAValueIndex(), true
 	}
-	return buildCFGSSAValueIndexFromResultWithControl(ssaResult, control)
+	return buildCFGSSAValueIndexFromResultWithControl(ssaRes, control)
 }
 
 func buildCFGSSAValueIndexFromResult(ssaResult *ssaResult) cfgSSAValueIndex {
@@ -779,13 +840,16 @@ func cfgSSAPredicateProvenance(
 		)}
 	}
 	formula := extractSSAPredicateFormula(pass, values, condition, truthy)
-	if formula.unsupported {
+	if formula.unsupported && !formulaHasConcreteConstraints(formula) {
 		formula = extractSSASwitchCasePredicate(pass, values, from, truthy)
 	}
 	if formula.unsupported && cfgSSAPredicateIsNondeterministicBranch(condition) {
 		formula = cfgSSAConstraintFormula{alternatives: [][]cfgPredicateConstraint{{}}}
 	}
 	if formula.unsupported {
+		if encodedPartial := encodeCFGSSAPartialPredicateFormula(formula); encodedPartial != "" {
+			return []string{encodedPartial}
+		}
 		return []string{fmt.Sprintf(
 			"ssa-unsupported|from=%d|to=%d|condition=%s|truthy=%t",
 			from.Index,

@@ -37,6 +37,7 @@ func (o cfgRefinementOverride) hasConcreteAction() bool {
 
 type cfgRefinementRequest struct {
 	Pass            *analysis.Pass
+	SSAResult       *ssaResult
 	Position        token.Pos
 	CFG             *gocfg.CFG
 	Result          interprocPathResult
@@ -112,7 +113,7 @@ func (c cfgRefinementController) Refine(request cfgRefinementRequest) interprocP
 	iterations := 0
 	queries := 0
 	discharged := map[string]bool{}
-	decision := c.checkFeasibilityWithDeadline(c.backend, request.Pass, request.Position, request.CFG, record, deadline)
+	decision := c.checkFeasibilityWithSSAAndDeadline(c.backend, request.Pass, request.SSAResult, request.Position, request.CFG, record, deadline)
 	verdict, reason := decision.Result, decision.Reason
 	dischargeHash := refinementDischargeHash(result, record, decision)
 	if feasibilityDeadlineReached(deadline) {
@@ -187,7 +188,7 @@ func (c cfgRefinementController) Refine(request cfgRefinementRequest) interprocP
 		}
 		result = next
 		record = buildCFGWitnessRecordForRefinement(request, result)
-		decision = c.checkFeasibilityWithDeadline(c.backend, request.Pass, request.Position, request.CFG, record, deadline)
+		decision = c.checkFeasibilityWithSSAAndDeadline(c.backend, request.Pass, request.SSAResult, request.Position, request.CFG, record, deadline)
 		verdict, reason = decision.Result, decision.Reason
 		dischargeHash = refinementDischargeHash(result, record, decision)
 		if feasibilityDeadlineReached(deadline) {
@@ -325,15 +326,28 @@ func (c cfgRefinementController) checkFeasibilityWithDeadline(
 	record cfgWitnessRecord,
 	deadline cfgFeasibilityDeadline,
 ) cfgFeasibilityDecision {
+	return c.checkFeasibilityWithSSAAndDeadline(backend, pass, nil, pos, cfg, record, deadline)
+}
+
+func (c cfgRefinementController) checkFeasibilityWithSSAAndDeadline(
+	backend cfgFeasibilityBackend,
+	pass *analysis.Pass,
+	ssaRes *ssaResult,
+	pos token.Pos,
+	cfg *gocfg.CFG,
+	record cfgWitnessRecord,
+	deadline cfgFeasibilityDeadline,
+) cfgFeasibilityDecision {
 	if backend == nil {
 		return cfgFeasibilityDecision{}
 	}
 	query := cfgFeasibilityQuery{
-		Pass:     pass,
-		CFG:      cfg,
-		Witness:  record,
-		Timeout:  c.options.FeasibilityTimeout,
-		Position: pos,
+		Pass:      pass,
+		SSAResult: ssaRes,
+		CFG:       cfg,
+		Witness:   record,
+		Timeout:   c.options.FeasibilityTimeout,
+		Position:  pos,
 	}
 	query.Deadline = deadline
 	if feasibilityDeadlineExpired(query) {

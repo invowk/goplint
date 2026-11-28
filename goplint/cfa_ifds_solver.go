@@ -163,7 +163,7 @@ func (s interprocSolver) evaluateCastPathIFDS(input interprocCastPathInput) inte
 				funcKey = "cfg.cast"
 			}
 			if s.pass != nil {
-				graph = buildInterprocSupergraphFromCFGWithResolution(s.pass, input.CFG, funcKey)
+				graph = buildInterprocSupergraphFromCFGWithSSA(s.pass, s.ssa, input.CFG, funcKey)
 			} else {
 				graph = buildInterprocSupergraphFromCFG(input.CFG, funcKey)
 			}
@@ -218,6 +218,7 @@ func (s interprocSolver) evaluateCastPathIFDS(input interprocCastPathInput) inte
 							input.Target,
 							input.SummaryStack,
 							s.calleeSummaryCache,
+							s.ssa,
 						)
 					}
 					if nodeID.Kind == interprocNodeKindReturn {
@@ -253,6 +254,9 @@ func (s interprocSolver) evaluateCastPathIFDS(input interprocCastPathInput) inte
 						call, callOK := node.(*ast.CallExpr)
 						if !callOK {
 							return ideEdgeFuncIdentity, pathOutcomeReasonCallMapping
+						}
+						if isAutoSkipCall(s.pass, call) {
+							return ideEdgeFuncIdentity, pathOutcomeReasonNone
 						}
 						if exactCallUsesTarget(s.pass, call, input.Target, input.MethodCalls) {
 							return ideEdgeFuncConsume, pathOutcomeReasonNone
@@ -305,9 +309,19 @@ func (s interprocSolver) evaluateCastPathIFDS(input interprocCastPathInput) inte
 					}
 					return false
 				},
-				func(nodeID interprocNodeID, node ast.Node, _ protocolAbstractState) bool {
+				func(nodeID interprocNodeID, node ast.Node, state protocolAbstractState) bool {
 					if nodeID.FuncKey != start.FuncKey || nodeID.Kind != interprocNodeKindCall {
 						return false
+					}
+					if state.validationProven() {
+						if call, ok := node.(*ast.CallExpr); ok && isKnownReadOnlyStdlibCall(s.pass, call) {
+							return false
+						}
+					}
+					if state.Result == protocolErrorResultNonNil {
+						if call, ok := node.(*ast.CallExpr); ok && isAutoSkipCall(s.pass, call) {
+							return false
+						}
 					}
 					if validationProgram.nodeHasTargetInvocation(s.pass, node, input.Target) {
 						return false
@@ -335,6 +349,7 @@ func (s interprocSolver) evaluateCastPathIFDS(input interprocCastPathInput) inte
 					PruneEdge: func(edge interprocEdge, state protocolAbstractState) bool {
 						return state.validationRequired() && validationProgram.targetFailureDischargesObligationOnEdge(
 							s.pass,
+							input.Decl,
 							parentMap,
 							input.Target,
 							edge,
@@ -604,6 +619,7 @@ func ubvGraphNodeEdgeTag(
 	state protocolAbstractState,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
 	if node == nil || nodeID.Kind == interprocNodeKindReturn {
 		return ideEdgeFuncIdentity, pathOutcomeReasonNone
@@ -640,6 +656,9 @@ func ubvGraphNodeEdgeTag(
 		graphCallReferencesTarget(graph, nodeID, pass, target) {
 		return ideEdgeFuncIdentity, pathOutcomeReasonConcurrentMutation
 	}
+	if state.Result == protocolErrorResultNonNil && isAutoSkipCall(pass, call) {
+		return ideEdgeFuncIdentity, pathOutcomeReasonNone
+	}
 	if state.validationProven() {
 		return postValidationTargetEffectWithSummaryStack(
 			pass,
@@ -647,13 +666,14 @@ func ubvGraphNodeEdgeTag(
 			target,
 			summaryStack,
 			calleeSummaryCache,
+			ssaResults...,
 		)
 	}
 	if !state.validationRequired() {
 		return ideEdgeFuncIdentity, pathOutcomeReasonNone
 	}
 	escapeOutcome, escapeReason := callUsesTargetOutcomeWithSummaryStack(
-		pass, call, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache,
+		pass, call, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, ssaResults...,
 	)
 	if escapeOutcome == pathOutcomeInconclusive {
 		return ideEdgeFuncIdentity, escapeReason

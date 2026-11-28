@@ -164,10 +164,7 @@ func inspectConstructorReturnError(
 ) {
 	pkgName := packageName(pass.Pkg)
 
-	// Build a set of struct names that have Validate() methods (same-package).
-	validatableStructs := buildValidatableStructs(pass)
-
-	// Walk file decls to access FuncDecl for cross-package type resolution.
+	// Walk file decls to resolve constructor return type and Validate() method.
 	for _, file := range pass.Files {
 		if isTestFile(pass, file.Pos()) {
 			continue
@@ -175,6 +172,9 @@ func inspectConstructorReturnError(
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv != nil || fn.Body == nil {
+				continue
+			}
+			if hasIgnoreDirective(fn.Doc, nil) {
 				continue
 			}
 
@@ -198,22 +198,14 @@ func inspectConstructorReturnError(
 				continue
 			}
 			retInfo := resolveReturnTypeValidateInfo(pass, fn)
+			if !retInfo.HasValidate {
+				continue
+			}
 			returnTypeKey := retInfo.TypeKey
 			if returnTypeKey == "" {
 				returnTypeKey = pass.Pkg.Path() + "." + returnType
 			}
-
-			// Check if the return type has Validate(). Try same-package
-			// fast path first, then cross-package via type checker.
-			var returnTypePkg string
-			if validatableStructs[returnType] {
-				returnTypePkg = pkgName
-			} else {
-				if !retInfo.HasValidate {
-					continue
-				}
-				returnTypePkg = retInfo.TypePkgName
-			}
+			returnTypePkg := retInfo.TypePkgName
 			if returnTypePkg == "" {
 				returnTypePkg = pkgName
 			}
@@ -267,6 +259,7 @@ type withFuncInfo struct {
 	name       string     // function name (e.g., "WithHost")
 	paramType  types.Type // resolved type of the first non-option parameter, nil if none
 	paramCount int        // total parameter count
+	typeParams *types.TypeParamList
 }
 
 // trackWithFunctions records free functions named WithXxx that return a
@@ -311,16 +304,23 @@ func trackWithFunctions(pass *analysis.Pass, fn *ast.FuncDecl, optionTypes map[s
 	// Resolve parameter shape for signature and type verification.
 	paramCount := countParams(fn.Type.Params)
 
-	// Resolve the first parameter type for type verification.
+	// Resolve the first parameter type and generic type parameters for type verification.
 	var paramType types.Type
 	if fn.Type.Params != nil && len(fn.Type.Params.List) > 0 {
 		paramType = pass.TypesInfo.TypeOf(fn.Type.Params.List[0].Type)
+	}
+	var typeParams *types.TypeParamList
+	if obj := pass.TypesInfo.Defs[fn.Name]; obj != nil {
+		if sig, ok := obj.Type().(*types.Signature); ok {
+			typeParams = sig.TypeParams()
+		}
 	}
 
 	out[targetStruct] = append(out[targetStruct], withFuncInfo{
 		name:       name,
 		paramType:  paramType,
 		paramCount: paramCount,
+		typeParams: typeParams,
 	})
 }
 
@@ -337,7 +337,13 @@ func collectExportedStructsWithFields(pass *analysis.Pass, node *ast.GenDecl, ou
 		if !ok {
 			continue
 		}
-		if hasIgnoreDirective(node.Doc, ts.Doc) {
+		if hasIgnoreDirective(node.Doc, ts.Doc) || hasIgnoreDirective(nil, ts.Comment) {
+			continue
+		}
+
+		// Skip type aliases (e.g., type Alias = struct{ ... }) since Go
+		// does not permit methods or distinct constructors on them.
+		if ts.Assign.IsValid() {
 			continue
 		}
 
@@ -359,11 +365,14 @@ func collectExportedStructsWithFields(pass *analysis.Pass, node *ast.GenDecl, ou
 			name:    ts.Name.Name,
 			pos:     ts.Name.Pos(),
 			typeKey: typeKey,
-			mutable: hasMutableDirective(node.Doc, ts.Doc),
+			mutable: hasMutableDirective(node.Doc, ts.Doc) || hasDirectiveKey(nil, ts.Comment, "mutable"),
 		}
 
 		// Collect field metadata for structural checks.
 		for _, field := range st.Fields.List {
+			if hasIgnoreDirective(field.Doc, field.Comment) {
+				continue
+			}
 			isInternal := hasInternalDirective(field.Doc, field.Comment)
 			for _, fieldName := range field.Names {
 				info.fields = append(info.fields, structFieldMeta{
@@ -408,9 +417,18 @@ func reportWrongConstructorSig(pass *analysis.Pass, structs []exportedStructInfo
 			// For variant constructors (name longer than "New" + structName),
 			// disambiguate likely alternate targets by returned type.
 			isExact := ctorName == prefix
-			if !isExact && ctorInfo.returnTypeName != "" && ctorInfo.returnTypeName != s.name && !ctorInfo.returnsInterface {
+			returnMatchesStruct := ctorInfo.returnTypeName == s.name
+			if s.typeKey != "" && ctorInfo.returnTypeKey != "" {
+				returnMatchesStruct = sameStructTypeIdentity(s.typeKey, ctorInfo.returnTypeKey)
+			}
+			if !isExact && ctorInfo.returnTypeName != "" && !returnMatchesStruct && !ctorInfo.returnsInterface {
 				candidatePrefix := "New" + ctorInfo.returnTypeName
 				if strings.HasPrefix(ctorName, candidatePrefix) {
+					continue
+				}
+				remainder := strings.TrimPrefix(ctorName, prefix)
+				if isNamedTargetStructInPackage(structs, ctorInfo.returnTypeKey, ctorInfo.returnTypeName) &&
+					hasReturnTypeSegment(remainder, ctorInfo.returnTypeName) {
 					continue
 				}
 			}
@@ -424,7 +442,7 @@ func reportWrongConstructorSig(pass *analysis.Pass, structs []exportedStructInfo
 			switch {
 			case ctorInfo.returnTypeName == "":
 				msg = fmt.Sprintf("constructor %s() for %s has no return type", ctorName, qualName)
-			case ctorInfo.returnTypeName == s.name:
+			case returnMatchesStruct:
 				continue // correct return type
 			default:
 				msg = fmt.Sprintf("constructor %s() for %s returns %s, expected %s",
@@ -439,6 +457,32 @@ func reportWrongConstructorSig(pass *analysis.Pass, structs []exportedStructInfo
 			reportDiagnostic(pass, ctorInfo.pos, CategoryWrongConstructorSig, findingID, msg)
 		}
 	}
+}
+
+func isNamedTargetStructInPackage(structs []exportedStructInfo, returnTypeKey, returnTypeName string) bool {
+	for _, st := range structs {
+		if st.typeKey != "" && returnTypeKey != "" {
+			if sameStructTypeIdentity(st.typeKey, returnTypeKey) {
+				return true
+			}
+			continue
+		}
+		if st.name == returnTypeName {
+			return true
+		}
+	}
+	return false
+}
+
+func hasReturnTypeSegment(remainder, returnTypeName string) bool {
+	if remainder == "" || returnTypeName == "" || !strings.HasPrefix(remainder, returnTypeName) {
+		return false
+	}
+	if len(remainder) == len(returnTypeName) {
+		return true
+	}
+	nextRune := rune(remainder[len(returnTypeName)])
+	return unicode.IsUpper(nextRune) || unicode.IsDigit(nextRune)
 }
 
 // reportMissingFuncOptions reports both:
@@ -537,7 +581,7 @@ func reportMissingFuncOptions(
 			}
 
 			expectedWith := "With" + capitalizeFirst(f.name)
-			wfi, found := withMap[expectedWith]
+			wfi, found := lookupWithFunc(withMap, expectedWith)
 			if !found {
 				msg := fmt.Sprintf("struct %s has %s type but field %q has no %s() function",
 					qualName, optTypeName, f.name, expectedWith)
@@ -549,9 +593,10 @@ func reportMissingFuncOptions(
 			}
 
 			// B3: Verify WithXxx signature shape and parameter type.
+			actualWith := wfi.name
 			if wfi.paramCount != 1 {
 				msg := fmt.Sprintf("%s() should accept exactly one parameter matching field %s.%s, got %d parameters",
-					expectedWith, s.name, f.name, wfi.paramCount)
+					actualWith, s.name, f.name, wfi.paramCount)
 				findingID := PackageScopedFindingID(pass, CategoryWrongFuncOptionType, qualName, f.name, expectedWith, "arity")
 				if !bl.ContainsFinding(CategoryWrongFuncOptionType, findingID, msg) {
 					reportDiagnostic(pass, f.pos, CategoryWrongFuncOptionType, findingID, msg)
@@ -559,10 +604,10 @@ func reportMissingFuncOptions(
 				continue
 			}
 			if wfi.paramType != nil && len(s.fields) > 0 {
-				fieldType := fieldTypeForMeta(pass, s.name, f.name)
-				if fieldType != nil && !types.Identical(wfi.paramType, fieldType) {
+				fieldType, structTPs := fieldTypeAndParamsForMeta(pass, s.name, f.name)
+				if fieldType != nil && !typesMatchModTypeParams(wfi.paramType, fieldType, wfi.typeParams, structTPs) {
 					msg := fmt.Sprintf("%s() parameter type %s does not match field %s.%s type %s",
-						expectedWith,
+						actualWith,
 						types.TypeString(wfi.paramType, nil),
 						s.name, f.name,
 						types.TypeString(fieldType, nil))
@@ -636,7 +681,7 @@ func reportMissingStructValidate(
 		}
 
 		// Skip error types — they typically don't need Validate().
-		if strings.HasSuffix(s.name, "Error") || methods[s.name+".Error"] != nil {
+		if strings.HasSuffix(s.name, "Error") || hasErrorMethodInfo(pass, s.name, methods) {
 			continue
 		}
 
@@ -645,7 +690,7 @@ func reportMissingStructValidate(
 			continue
 		}
 
-		mi := methods[s.name+".Validate"]
+		mi := lookupStructMethodInfo(pass, s.name, validateMethodName, methods)
 		if mi != nil {
 			// Method exists — verify its signature matches the contract.
 			if mi.paramCount != 0 || mi.resultTypes != expectedValidateSig {
@@ -672,24 +717,128 @@ func reportMissingStructValidate(
 // fieldTypeForMeta looks up the actual types.Type for a struct field by
 // struct name and field name. Returns nil if the struct or field is not found.
 func fieldTypeForMeta(pass *analysis.Pass, structName, fieldName string) types.Type {
+	fieldType, _ := fieldTypeAndParamsForMeta(pass, structName, fieldName)
+	return fieldType
+}
+
+func fieldTypeAndParamsForMeta(pass *analysis.Pass, structName, fieldName string) (types.Type, *types.TypeParamList) {
 	obj := pass.Pkg.Scope().Lookup(structName)
 	if obj == nil {
-		return nil
+		return nil, nil
 	}
-	named, ok := obj.Type().(*types.Named)
-	if !ok {
-		return nil
+	named := unwrapNamedType(obj.Type(), false)
+	if named == nil {
+		return nil, nil
 	}
 	st, ok := named.Underlying().(*types.Struct)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	for field := range st.Fields() {
 		if field.Name() == fieldName {
-			return field.Type()
+			return field.Type(), named.TypeParams()
 		}
 	}
-	return nil
+	return nil, nil
+}
+
+func lookupWithFunc(withMap map[string]withFuncInfo, expectedWith string) (withFuncInfo, bool) {
+	if wfi, ok := withMap[expectedWith]; ok {
+		return wfi, true
+	}
+	candidates := make([]string, 0, len(withMap))
+	for name := range withMap {
+		if strings.EqualFold(name, expectedWith) {
+			candidates = append(candidates, name)
+		}
+	}
+	if len(candidates) == 0 {
+		return withFuncInfo{}, false
+	}
+	slices.Sort(candidates)
+	return withMap[candidates[0]], true
+}
+
+func typesMatchModTypeParams(
+	a, b types.Type,
+	aTPs, bTPs *types.TypeParamList,
+) bool {
+	if types.Identical(a, b) {
+		return true
+	}
+	if aTPs == nil || bTPs == nil || aTPs.Len() != bTPs.Len() || aTPs.Len() == 0 {
+		return false
+	}
+	return sameTypeWithTPIndex(a, b, aTPs, bTPs)
+}
+
+func sameTypeWithTPIndex(a, b types.Type, aTPs, bTPs *types.TypeParamList) bool {
+	if types.Identical(a, b) {
+		return true
+	}
+	a, b = types.Unalias(a), types.Unalias(b)
+	switch at := a.(type) {
+	case *types.TypeParam:
+		bt, ok := b.(*types.TypeParam)
+		return ok && at.Index() == bt.Index() &&
+			at.Index() >= 0 && at.Index() < aTPs.Len() &&
+			aTPs.At(at.Index()) == at && bTPs.At(bt.Index()) == bt
+	case *types.Pointer:
+		bt, ok := b.(*types.Pointer)
+		return ok && sameTypeWithTPIndex(at.Elem(), bt.Elem(), aTPs, bTPs)
+	case *types.Slice:
+		bt, ok := b.(*types.Slice)
+		return ok && sameTypeWithTPIndex(at.Elem(), bt.Elem(), aTPs, bTPs)
+	case *types.Array:
+		bt, ok := b.(*types.Array)
+		return ok && at.Len() == bt.Len() && sameTypeWithTPIndex(at.Elem(), bt.Elem(), aTPs, bTPs)
+	case *types.Map:
+		bt, ok := b.(*types.Map)
+		return ok && sameTypeWithTPIndex(at.Key(), bt.Key(), aTPs, bTPs) &&
+			sameTypeWithTPIndex(at.Elem(), bt.Elem(), aTPs, bTPs)
+	case *types.Chan:
+		bt, ok := b.(*types.Chan)
+		return ok && at.Dir() == bt.Dir() && sameTypeWithTPIndex(at.Elem(), bt.Elem(), aTPs, bTPs)
+	case *types.Named:
+		bt, ok := b.(*types.Named)
+		if !ok || at.Origin() != bt.Origin() {
+			return false
+		}
+		aArgs, bArgs := at.TypeArgs(), bt.TypeArgs()
+		if aArgs.Len() != bArgs.Len() {
+			return false
+		}
+		for i := range aArgs.Len() {
+			if !sameTypeWithTPIndex(aArgs.At(i), bArgs.At(i), aTPs, bTPs) {
+				return false
+			}
+		}
+		return true
+	case *types.Signature:
+		bt, ok := b.(*types.Signature)
+		if !ok || at.Variadic() != bt.Variadic() {
+			return false
+		}
+		return sameTupleWithTPIndex(at.Params(), bt.Params(), aTPs, bTPs) &&
+			sameTupleWithTPIndex(at.Results(), bt.Results(), aTPs, bTPs)
+	case *types.Tuple:
+		bt, ok := b.(*types.Tuple)
+		return ok && sameTupleWithTPIndex(at, bt, aTPs, bTPs)
+	default:
+		return false
+	}
+}
+
+func sameTupleWithTPIndex(a, b *types.Tuple, aTPs, bTPs *types.TypeParamList) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	for i := range a.Len() {
+		if !sameTypeWithTPIndex(a.At(i).Type(), b.At(i).Type(), aTPs, bTPs) {
+			return false
+		}
+	}
+	return true
 }
 
 // canonicalOptionTypeName returns a deterministic option type name from a

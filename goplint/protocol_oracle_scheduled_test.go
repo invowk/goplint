@@ -3,13 +3,15 @@
 package goplint
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
+	"sync"
 	"testing"
 
 	"github.com/invowk/goplint/internal/protocoloracle"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 const (
@@ -46,37 +48,68 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 		shards = append(shards, shard)
 	}
 
+	type shardResult struct {
+		counts       generatedComparisonCounts
+		fingerprints []string
+		count        int
+		err          error
+	}
+	shardResults := make([]shardResult, len(shards))
+	workers := min(len(shards), max(1, runtime.GOMAXPROCS(0)))
+	jobs := make(chan int, len(shards))
+	for idx := range shards {
+		jobs <- idx
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for idx := range jobs {
+				shard := shards[idx]
+				expected, cardinalityErr := protocoloracle.ProfileShardCardinality(manifest, profileName, shard)
+				if cardinalityErr != nil {
+					shardResults[idx].err = fmt.Errorf("derive scheduled shard %d cardinality: %w", shard, cardinalityErr)
+					continue
+				}
+				var out shardResult
+				shardCount := 0
+				enumErr := protocoloracle.EnumerateShard(manifest, profileName, shard, func(program protocoloracle.Program) error {
+					counts, compareErr := compareGeneratedGoProgramErr(program, profile.MaxStates, "")
+					if compareErr != nil {
+						return compareErr
+					}
+					out.counts.add(counts)
+					out.fingerprints = append(out.fingerprints, program.Fingerprint())
+					shardCount++
+					return nil
+				})
+				if enumErr != nil {
+					shardResults[idx].err = fmt.Errorf("scheduled shard %d: %w", shard, enumErr)
+					continue
+				}
+				if shardCount != expected || shardCount == 0 {
+					shardResults[idx].err = fmt.Errorf("scheduled shard %d count = %d, want derived nonzero count %d", shard, shardCount, expected)
+					continue
+				}
+				out.count = shardCount
+				shardResults[idx] = out
+			}
+		})
+	}
+	wg.Wait()
+
 	programCount := 0
 	comparisonCounts := generatedComparisonCounts{}
 	scheduledFingerprints := make(map[string]bool)
-	programObservations := make([]soundnessgate.ObservedMember, 0, profile.ExpectedProgramCount)
-	for _, shard := range shards {
-		expected, cardinalityErr := protocoloracle.ProfileShardCardinality(manifest, profileName, shard)
-		if cardinalityErr != nil {
-			t.Fatalf("derive scheduled shard %d cardinality: %v", shard, cardinalityErr)
+	for _, res := range shardResults {
+		if res.err != nil {
+			t.Fatal(res.err)
 		}
-		shardCount := 0
-		err = protocoloracle.EnumerateShard(manifest, profileName, shard, func(program protocoloracle.Program) error {
-			counts, compareErr := compareGeneratedGoProgram(t, program, profile.MaxStates, "")
-			if compareErr != nil {
-				return compareErr
-			}
-			comparisonCounts.add(counts)
-			scheduledFingerprints[program.Fingerprint()] = true
-			programObservations = append(programObservations, soundnessgate.ObservedMember{
-				PopulationID: "generated-programs",
-				MemberID:     program.Fingerprint(),
-			})
-			shardCount++
-			programCount++
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("scheduled shard %d: %v", shard, err)
+		comparisonCounts.add(res.counts)
+		for _, fp := range res.fingerprints {
+			scheduledFingerprints[fp] = true
 		}
-		if shardCount != expected || shardCount == 0 {
-			t.Fatalf("scheduled shard %d count = %d, want derived nonzero count %d", shard, shardCount, expected)
-		}
+		programCount += res.count
 	}
 	if shardValue != "" {
 		return
@@ -102,18 +135,4 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 	if comparisonCounts.ViolationCases == 0 || comparisonCounts.InconclusiveCases == 0 {
 		t.Fatalf("scheduled analyzer outcomes are vacuous: %+v", comparisonCounts)
 	}
-	observations := programObservations
-	if comparisonCounts.ViolationCases > 0 {
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "protocol-categories",
-			MemberID:     "violation",
-		})
-	}
-	if comparisonCounts.InconclusiveCases > 0 {
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "protocol-categories",
-			MemberID:     "inconclusive",
-		})
-	}
-	emitSoundnessSubgateReport(t, observedPopulations(t, observations))
 }

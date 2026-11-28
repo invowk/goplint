@@ -18,7 +18,7 @@ func (c *Config) Validate() error {
 }
 
 // NewConfig calls Validate() — should NOT be flagged by constructor-validates.
-func NewConfig(name string) (*Config, error) { // want `parameter "name" of constructorvalidates\.NewConfig uses primitive type string`
+func NewConfig(name string) (*Config, error) { // want NewConfig:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewConfig:1" `parameter "name" of constructorvalidates\.NewConfig uses primitive type string`
 	c := &Config{name: name}
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -108,7 +108,7 @@ func (r *Resolver) Validate() error {
 	return nil
 }
 
-func NewResolverFromPath(path string) (*Resolver, error) { // want `parameter "path" of constructorvalidates\.NewResolverFromPath uses primitive type string`
+func NewResolverFromPath(path string) (*Resolver, error) { // want NewResolverFromPath:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewResolverFromPath:1" `parameter "path" of constructorvalidates\.NewResolverFromPath uses primitive type string`
 	r := &Resolver{path: path}
 	if err := r.Validate(); err != nil {
 		return nil, err
@@ -524,7 +524,7 @@ func (e *EarlyReturn) Validate() error {
 
 // NewEarlyReturn validates on the success path. The early nil/error return
 // must not force a constructor-validates finding.
-func NewEarlyReturn(name string, fail bool) (*EarlyReturn, error) { // want `parameter "name" of constructorvalidates\.NewEarlyReturn uses primitive type string`
+func NewEarlyReturn(name string, fail bool) (*EarlyReturn, error) { // want NewEarlyReturn:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewEarlyReturn:1" `parameter "name" of constructorvalidates\.NewEarlyReturn uses primitive type string`
 	if fail {
 		return nil, fmt.Errorf("forced failure")
 	}
@@ -802,7 +802,7 @@ func passthroughHelperOriginValue(v HelperOriginValue) (HelperOriginValue, error
 
 // NewHelperOriginChecked receives the value from a same-package helper and
 // validates the exact returned object directly.
-func NewHelperOriginChecked(label HelperLabel) (HelperOriginValue, error) {
+func NewHelperOriginChecked(label HelperLabel) (HelperOriginValue, error) { // want NewHelperOriginChecked:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewHelperOriginChecked:1"
 	value, err := buildHelperOriginValue(label)
 	if err != nil {
 		return HelperOriginValue{}, err
@@ -832,7 +832,7 @@ func buildHelperOriginPointer(label HelperLabel) (*HelperResultValidated, error)
 
 // NewHelperOriginPointerChecked receives a pointer value from a same-package
 // helper and validates the exact returned object directly.
-func NewHelperOriginPointerChecked(label HelperLabel) (*HelperResultValidated, error) {
+func NewHelperOriginPointerChecked(label HelperLabel) (*HelperResultValidated, error) { // want NewHelperOriginPointerChecked:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewHelperOriginPointerChecked:1"
 	value, err := buildHelperOriginPointer(label)
 	if err != nil {
 		return nil, err

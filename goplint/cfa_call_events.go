@@ -34,14 +34,15 @@ func (id protocolCallSiteID) Key() string {
 }
 
 type protocolCallEvent struct {
-	ID          protocolCallSiteID
-	Call        *ast.CallExpr
-	Instruction ssa.CallInstruction
-	Caller      *ssa.Function
-	Callee      *ssa.Function
-	Phase       protocolCallEventPhase
-	Mapped      bool
-	Builtin     string
+	ID                      protocolCallSiteID
+	Call                    *ast.CallExpr
+	Instruction             ssa.CallInstruction
+	Caller                  *ssa.Function
+	Callee                  *ssa.Function
+	Phase                   protocolCallEventPhase
+	Mapped                  bool
+	Builtin                 string
+	ShortCircuitConditional bool
 }
 
 type protocolCallEventIndex struct {
@@ -52,8 +53,8 @@ type protocolCallEventIndex struct {
 }
 
 func buildProtocolCallEventIndex(pass *analysis.Pass, ssaRes *ssaResult) protocolCallEventIndex {
-	if ssaRes == nil {
-		return buildProtocolCallEventIndexUncached(pass, nil)
+	if ssaRes == nil || ssaRes.pass != pass {
+		return buildProtocolCallEventIndexUncached(pass, ssaRes)
 	}
 	ssaRes.callEventIndexOnce.Do(func() {
 		ssaRes.callEventIndex = buildProtocolCallEventIndexUncached(pass, ssaRes)
@@ -231,7 +232,9 @@ func (index protocolCallEventIndex) eventsForProcedureNode(
 	}
 
 	result := make([]protocolCallEvent, 0, len(relevantCalls))
+	shortCircuitRHSCalls := collectShortCircuitRHSCalls(node)
 	blockIndex := -1
+	multiBlockSplit := false
 	for _, call := range relevantCalls {
 		candidates := make([]protocolCallEvent, 0, 1)
 		for _, candidate := range index.byLparen[call.Lparen] {
@@ -246,19 +249,162 @@ func (index protocolCallEventIndex) eventsForProcedureNode(
 		if blockIndex < 0 {
 			blockIndex = event.ID.BlockIndex
 		} else if event.ID.BlockIndex != blockIndex {
-			// A single AST CFG node cannot be linearized across multiple SSA
-			// blocks without inventing an order. Fail closed at the mapping layer.
-			return index.unmappedEvents(pass, procedure, relevantCalls)
+			if !isTopLevelShortCircuitNode(node) || eventIsValidateMethodCall(pass, event) {
+				// A single AST CFG node cannot be linearized across multiple SSA
+				// blocks without inventing an order, and Validate() on a conditionally
+				// skipped short-circuit operand must never be linearized.
+				return index.unmappedEvents(pass, procedure, relevantCalls)
+			}
+			multiBlockSplit = true
 		}
 		if event.Builtin == "" {
 			event.Builtin = protocolASTBuiltinName(pass, call)
 		}
+		event.ShortCircuitConditional = shortCircuitRHSCalls[call]
 		result = append(result, event)
 	}
-	sort.SliceStable(result, func(left, right int) bool {
-		return protocolCallEventLess(result[left], result[right])
-	})
+	if multiBlockSplit {
+		sort.SliceStable(result, func(left, right int) bool {
+			leftCall, rightCall := result[left].Call, result[right].Call
+			if leftCall != nil && rightCall != nil && leftCall != rightCall {
+				leftContainsRight := leftCall.Pos() <= rightCall.Pos() && leftCall.End() >= rightCall.End()
+				rightContainsLeft := rightCall.Pos() <= leftCall.Pos() && rightCall.End() >= leftCall.End()
+				if leftContainsRight != rightContainsLeft {
+					return rightContainsLeft
+				}
+				return leftCall.Pos() < rightCall.Pos()
+			}
+			return protocolCallEventLess(result[left], result[right])
+		})
+	} else {
+		sort.SliceStable(result, func(left, right int) bool {
+			return protocolCallEventLess(result[left], result[right])
+		})
+	}
 	return result
+}
+
+func isTopLevelShortCircuitNode(node ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	var root ast.Expr
+	switch typed := node.(type) {
+	case ast.Expr:
+		root = typed
+	case *ast.ExprStmt:
+		root = typed.X
+	case *ast.AssignStmt:
+		if len(typed.Rhs) != 1 {
+			return false
+		}
+		root = typed.Rhs[0]
+	case *ast.ReturnStmt:
+		if len(typed.Results) != 1 {
+			return false
+		}
+		root = typed.Results[0]
+	default:
+		return false
+	}
+	for root != nil {
+		root = stripParens(root)
+		if unary, ok := root.(*ast.UnaryExpr); ok && unary.Op == token.NOT {
+			root = unary.X
+			continue
+		}
+		bin, ok := root.(*ast.BinaryExpr)
+		if !ok || (bin.Op != token.LAND && bin.Op != token.LOR) {
+			return false
+		}
+		return exprHasNoNestedShortCircuitInCalls(root)
+	}
+	return false
+}
+
+func exprHasNoNestedShortCircuitInCalls(expr ast.Expr) bool {
+	if expr == nil {
+		return false
+	}
+	nestedInCall := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if nestedInCall {
+			return false
+		}
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		for _, arg := range call.Args {
+			if nodeContainsShortCircuitBinaryExpr(arg) {
+				nestedInCall = true
+				return false
+			}
+		}
+		return false
+	})
+	return !nestedInCall
+}
+
+func nodeContainsShortCircuitBinaryExpr(node ast.Node) bool {
+	if node == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(node, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		bin, ok := n.(*ast.BinaryExpr)
+		if ok && (bin.Op == token.LAND || bin.Op == token.LOR) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func collectShortCircuitRHSCalls(node ast.Node) map[*ast.CallExpr]bool {
+	if node == nil {
+		return nil
+	}
+	var rhsCalls map[*ast.CallExpr]bool
+	ast.Inspect(node, func(n ast.Node) bool {
+		bin, ok := n.(*ast.BinaryExpr)
+		if !ok || (bin.Op != token.LAND && bin.Op != token.LOR) {
+			return true
+		}
+		ast.Inspect(bin.Y, func(inner ast.Node) bool {
+			call, ok := inner.(*ast.CallExpr)
+			if ok {
+				if rhsCalls == nil {
+					rhsCalls = make(map[*ast.CallExpr]bool)
+				}
+				rhsCalls[call] = true
+			}
+			return true
+		})
+		return true
+	})
+	return rhsCalls
+}
+
+func eventIsValidateMethodCall(pass *analysis.Pass, event protocolCallEvent) bool {
+	if event.Callee != nil && event.Callee.Name() == validateMethodName {
+		return true
+	}
+	if event.Call == nil {
+		return false
+	}
+	sel, ok := stripParens(event.Call.Fun).(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != validateMethodName {
+		return false
+	}
+	if fn, ok := protocolCalledFunction(pass.TypesInfo, sel); ok && fn.Name() == validateMethodName {
+		return true
+	}
+	return pass == nil || pass.TypesInfo == nil
 }
 
 func (index protocolCallEventIndex) candidateCallers(

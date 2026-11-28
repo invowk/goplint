@@ -57,39 +57,60 @@ func inspectPathmatrixDivergent(pass *analysis.Pass, fn *ast.FuncDecl, cfg *Exce
 		return
 	}
 
+	varBindings := make(map[*types.Var]ast.Expr)
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if n == nil {
 			return false
 		}
-		lit, ok := n.(*ast.CompositeLit)
-		if !ok {
-			return true
-		}
-		if !isPathmatrixExpectationsType(pass, lit) {
-			return true
-		}
-		overriddenWindowsFields := windowsOverrideFields(pass, lit)
-		for _, elt := range lit.Elts {
-			kv, ok := elt.(*ast.KeyValueExpr)
-			if !ok {
-				continue
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for idx, lhs := range node.Lhs {
+				if idx >= len(node.Rhs) {
+					continue
+				}
+				if v := varFromIdentExpr(pass, lhs); v != nil {
+					varBindings[v] = node.Rhs[idx]
+				}
 			}
-			fieldName := keyExprName(kv.Key)
-			if !isDivergentExpectationField(fieldName) {
-				continue
+		case *ast.ValueSpec:
+			for idx, lhs := range node.Names {
+				if idx >= len(node.Values) {
+					continue
+				}
+				if v := varFromIdentExpr(pass, lhs); v != nil {
+					varBindings[v] = node.Values[idx]
+				}
 			}
-			if overriddenWindowsFields[fieldName] {
-				continue
+		case *ast.CompositeLit:
+			if !isPathmatrixExpectationsType(pass, node) {
+				return true
 			}
-			passRelativeCall, found := findPassRelativeCall(pass, kv.Value)
-			if !found {
-				continue
+			overriddenWindowsFields := windowsOverrideFields(pass, node)
+			for _, elt := range node.Elts {
+				kv, ok := elt.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				fieldName := keyExprName(kv.Key)
+				if !isDivergentExpectationField(fieldName) {
+					continue
+				}
+				if overriddenWindowsFields[fieldName] {
+					continue
+				}
+				passRelativeCall, found := findPassRelativeCall(pass, kv.Value)
+				if !found {
+					continue
+				}
+				if hasIgnoreAtPos(pass, passRelativeCall.Pos()) {
+					continue
+				}
+				constName, found := referencedDivergentInputConstant(pass, passRelativeCall.Args[0], varBindings)
+				if !found {
+					continue
+				}
+				reportPathmatrixDivergentFinding(pass, passRelativeCall, funcQualName, fieldName, constName, bl)
 			}
-			constName, found := referencedDivergentInputConstant(pass, passRelativeCall.Args[0])
-			if !found {
-				continue
-			}
-			reportPathmatrixDivergentFinding(pass, passRelativeCall, funcQualName, fieldName, constName, bl)
 		}
 		return true
 	})
@@ -97,17 +118,20 @@ func inspectPathmatrixDivergent(pass *analysis.Pass, fn *ast.FuncDecl, cfg *Exce
 
 // isPathmatrixExpectationsType reports whether lit is a composite literal
 // of the pathmatrix.Expectations struct type. Used to scope the check to
-// matrix call sites.
+// matrix call sites (including elided composite literals in slice/map literals).
 func isPathmatrixExpectationsType(pass *analysis.Pass, lit *ast.CompositeLit) bool {
-	if pass == nil || pass.TypesInfo == nil || lit == nil || lit.Type == nil {
+	if pass == nil || pass.TypesInfo == nil || lit == nil {
 		return false
 	}
-	t := pass.TypesInfo.TypeOf(lit.Type)
+	t := pass.TypesInfo.TypeOf(lit)
+	if t == nil && lit.Type != nil {
+		t = pass.TypesInfo.TypeOf(lit.Type)
+	}
 	if t == nil {
 		return false
 	}
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok {
+	named := unwrapNamedType(t, false)
+	if named == nil {
 		return false
 	}
 	obj := named.Obj()
@@ -116,8 +140,8 @@ func isPathmatrixExpectationsType(pass *analysis.Pass, lit *ast.CompositeLit) bo
 
 // windowsOverrideFields returns the set of Expectations field names that
 // have an explicit override in the composite literal's OnWindows entry.
-// An override is treated as proof the author considered Windows
-// divergence for that field.
+// Dynamic helper/variable OnWindows overrides that cannot be inspected as a
+// composite literal conservatively mark the three divergent fields overridden.
 func windowsOverrideFields(pass *analysis.Pass, lit *ast.CompositeLit) map[string]bool {
 	overridden := make(map[string]bool)
 	for _, elt := range lit.Elts {
@@ -128,11 +152,14 @@ func windowsOverrideFields(pass *analysis.Pass, lit *ast.CompositeLit) map[strin
 		if keyExprName(kv.Key) != "OnWindows" {
 			continue
 		}
-		// Value may be a unary &-of-composite-literal or a function call
-		// that returns *PlatformOverride. Walk down to the composite
-		// literal payload, tolerating either shape.
+		if isNilIdent(kv.Value) {
+			continue
+		}
 		overlit := unwrapPlatformOverrideLiteral(kv.Value)
 		if overlit == nil {
+			overridden["WindowsDriveAbs"] = true
+			overridden["WindowsRooted"] = true
+			overridden["UNC"] = true
 			continue
 		}
 		for _, oElt := range overlit.Elts {
@@ -142,8 +169,6 @@ func windowsOverrideFields(pass *analysis.Pass, lit *ast.CompositeLit) map[strin
 			}
 			overridden[keyExprName(oKV.Key)] = true
 		}
-		// PlatformOverride uses pointer fields; assume any present field
-		// counts as an override for analysis purposes.
 		_ = pass
 	}
 	return overridden
@@ -212,11 +237,30 @@ func findPassRelativeCall(pass *analysis.Pass, expr ast.Expr) (*ast.CallExpr, bo
 // returns the constant's name if so. The walk handles direct
 // identifiers, binary-expression concatenation (e.g.
 // `pathmatrix.InputUNC + ".sh"`), and parenthesized expressions.
-func referencedDivergentInputConstant(pass *analysis.Pass, expr ast.Expr) (string, bool) {
+func referencedDivergentInputConstant(pass *analysis.Pass, expr ast.Expr, varBindings map[*types.Var]ast.Expr) (string, bool) {
+	return referencedDivergentInputConstantVisited(pass, expr, varBindings, nil)
+}
+
+func referencedDivergentInputConstantVisited(
+	pass *analysis.Pass,
+	expr ast.Expr,
+	varBindings map[*types.Var]ast.Expr,
+	visited map[*types.Var]bool,
+) (string, bool) {
 	if pass == nil || pass.TypesInfo == nil || expr == nil {
 		return "", false
 	}
-	switch e := expr.(type) {
+	switch e := stripParens(expr).(type) {
+	case *ast.Ident:
+		if v := varFromIdentExpr(pass, e); v != nil && varBindings[v] != nil {
+			if visited == nil {
+				visited = make(map[*types.Var]bool)
+			}
+			if !visited[v] {
+				visited[v] = true
+				return referencedDivergentInputConstantVisited(pass, varBindings[v], varBindings, visited)
+			}
+		}
 	case *ast.SelectorExpr:
 		if e.Sel == nil {
 			return "", false
@@ -230,14 +274,12 @@ func referencedDivergentInputConstant(pass *analysis.Pass, expr ast.Expr) (strin
 			return obj.Name(), true
 		}
 	case *ast.BinaryExpr:
-		if name, ok := referencedDivergentInputConstant(pass, e.X); ok {
+		if name, ok := referencedDivergentInputConstantVisited(pass, e.X, varBindings, visited); ok {
 			return name, true
 		}
-		if name, ok := referencedDivergentInputConstant(pass, e.Y); ok {
+		if name, ok := referencedDivergentInputConstantVisited(pass, e.Y, varBindings, visited); ok {
 			return name, true
 		}
-	case *ast.ParenExpr:
-		return referencedDivergentInputConstant(pass, e.X)
 	}
 	return "", false
 }

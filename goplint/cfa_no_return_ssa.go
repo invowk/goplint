@@ -4,6 +4,7 @@ package goplint
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 
 	"golang.org/x/tools/go/analysis"
@@ -24,53 +25,28 @@ func ssaCallIsDefinitelyNoReturn(pass *analysis.Pass, call *ast.CallExpr, result
 }
 
 func ssaCallCommonAtSourceCall(call *ast.CallExpr, result *ssaResult) *ssa.CallCommon {
-	if call == nil || result == nil || !result.availability().ready() || result.Pkg == nil {
+	if call == nil || result == nil || !result.availability().ready() || result.Pkg == nil || !call.Lparen.IsValid() {
 		return nil
 	}
-	var match *ssa.CallCommon
-	visitSSAFunctions(result.Pkg, func(function *ssa.Function) bool {
-		for _, block := range function.Blocks {
-			for _, instruction := range block.Instrs {
-				callInstruction, ok := instruction.(ssa.CallInstruction)
-				if !ok || callInstruction.Common() == nil || callInstruction.Common().Pos() != call.Lparen {
-					continue
+	result.ssaCallOnce.Do(func() {
+		byPos := make(map[token.Pos]*ssa.CallCommon)
+		for _, function := range protocolPackageFunctions(result) {
+			for _, block := range function.Blocks {
+				for _, instruction := range block.Instrs {
+					callInstruction, ok := instruction.(ssa.CallInstruction)
+					if !ok || callInstruction.Common() == nil || !callInstruction.Common().Pos().IsValid() {
+						continue
+					}
+					pos := callInstruction.Common().Pos()
+					if _, exists := byPos[pos]; !exists {
+						byPos[pos] = callInstruction.Common()
+					}
 				}
-				match = callInstruction.Common()
-				return false
 			}
 		}
-		return true
+		result.ssaCallByPos = byPos
 	})
-	return match
-}
-
-func visitSSAFunctions(pkg *ssa.Package, visit func(*ssa.Function) bool) {
-	if pkg == nil || visit == nil {
-		return
-	}
-	seen := make(map[*ssa.Function]bool)
-	var walk func(*ssa.Function) bool
-	walk = func(function *ssa.Function) bool {
-		if function == nil || seen[function] {
-			return true
-		}
-		seen[function] = true
-		if !visit(function) {
-			return false
-		}
-		for _, anonymous := range function.AnonFuncs {
-			if !walk(anonymous) {
-				return false
-			}
-		}
-		return true
-	}
-	for _, member := range pkg.Members {
-		function, ok := member.(*ssa.Function)
-		if ok && !walk(function) {
-			return
-		}
-	}
+	return result.ssaCallByPos[call.Lparen]
 }
 
 func ssaFunctionValueIsNoReturn(

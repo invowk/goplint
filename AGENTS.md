@@ -15,40 +15,22 @@ Replaces the manual full-codebase scan that agents performed via `/improve-type-
 | Run (JSON for agents) | `make check-types-json` |
 | **Run all DDD checks** | **`make check-types-all`** |
 | **Run all DDD checks (JSON)** | **`make check-types-all-json`** |
-| **Route and run canonical soundness** | **`make check-goplint-soundness`** |
-| **Documentation tier (static docs-guard)** | **`make check-goplint-docs`** |
-| **Force consumer profile** | **`make check-goplint-soundness-consumer`** |
-| **Force harness profile** | **`make check-goplint-soundness-harness`** |
-| **Check executor parity (plan-serial vs parallel)** | **`make check-goplint-harness-parity`** |
-| **Run module test suite** | **`make check-goplint-module-tests`** |
-| **Force semantic soundness** | **`make check-goplint-soundness-semantic`** |
-| **Check completion proof** | **`make check-goplint-soundness-complete`** |
-| **Generate retained exact-tree proof (v4)** | **`make generate-goplint-clean-tree-evidence`** |
-| **Generate retained proof, reusing a verified aggregate report (local iteration only)** | **`make generate-goplint-clean-tree-evidence-reusing`** |
-| **Re-bind retained proof after prose-only drift** | **`make rebind-goplint-clean-tree-evidence`** |
-| **Verify retained exact-tree proof (v4)** | **`make check-goplint-clean-tree-evidence`** |
-| **Verify accepting a reused aggregate (local iteration only)** | **`make check-goplint-clean-tree-evidence-allowing-reuse`** |
-| **Check mutation-kernel coverage** | **`make check-goplint-mutation-kernel-coverage`** |
-| **Check production integration** | **`make check-goplint-production-integration`** |
-| **Check historical counterexamples** | **`make check-goplint-counterexamples`** |
-| **Check production architecture** | **`make check-goplint-architecture`** |
-| **Check semantic catalog/oracles** | **`make check-semantic-spec`** |
-| **Check solver-core reference model** | **`make check-goplint-protocol-oracle`** |
-| **Check scheduled strict-superset oracle** | **`make check-goplint-protocol-oracle-scheduled`** |
-| **Check generated-Go E2E oracle** | **`make check-goplint-end-to-end-oracle`** |
-| **Check SSA refinement** | **`make check-cfg-refinement`** |
+| **Run all 6 soundness gates** | **`make check-goplint-soundness`** |
+| **Run race test suite** | **`make test-race`** |
+| **Run scheduled strict-superset oracle** | **`make check-goplint-protocol-oracle-scheduled`** |
 | **Check determinism** | **`make check-goplint-determinism`** |
 | **Check targeted mutation** | **`make check-goplint-targeted-mutation`** |
-| **Check race/repeat evidence** | **`make check-goplint-race-repeat`** |
-| **Refresh race/repeat timings** | **`make update-goplint-race-repeat-timings`** |
-| **Check canonical full scan** | **`make check-goplint-full-scan`** |
-| **Check consumer performance smoke** | **`make check-goplint-performance-smoke`** |
+| **Run dogfood audit (baseline + exceptions + review-dates)** | **`make check-goplint-dogfood`** |
 | **Check certified performance** | **`make check-goplint-benchmarks`** |
 | **Check baseline (regression gate)** | **`make check-baseline`** |
 | **Check exception governance** | **`make check-goplint-exceptions`** |
 | **Update baseline** | **`make update-baseline`** |
-| Run tests | `go test ./goplint/` |
-| Run tests (race) | `go test -race ./goplint/` |
+| **Run golangci-lint** | **`make lint`** |
+| **Check file lengths (`<= 1000` lines)** | **`make check-file-length`** |
+| **Check SPDX license headers** | **`make license-check`** |
+| **Cross-compile and vet for Windows** | **`make check-windows-build`** |
+| Run tests | `go test -count=1 ./goplint` |
+| Run tests (race) | `go test -race -count=1 ./goplint` |
 | Check missing Validate | `make build-goplint && ./bin/goplint -check-validate -config=exceptions.toml ./...` |
 | Check missing String | `make build-goplint && ./bin/goplint -check-stringer -config=exceptions.toml ./...` |
 | Check missing constructors | `make build-goplint && ./bin/goplint -check-constructors -config=exceptions.toml ./...` |
@@ -68,87 +50,15 @@ Replaces the manual full-codebase scan that agents performed via `/improve-type-
 | Check enum CUE sync | `make build-goplint && ./bin/goplint -check-enum-sync -config=exceptions.toml ./...` |
 | Canonical cast validation | `make build-goplint && ./bin/goplint -check-cast-validation -config=exceptions.toml ./...` |
 
-The targeted mutation command consumes the v2 manifest and profiles under
-`testdata/mutation/`. A causal kill requires the declared structured
-assertion-level mismatch; compilation failure, timeout, panic, a generic test
-failure, or the right test failing at the wrong assertion is invalid. Evidence
-stages are derived from each mutant's `changed_stages` field.
-
-The mutation-kernel coverage subgate binds `spec/semantic-rules.v1.json`, the
-blocking v2 profile, and its mutant catalog. Every semantic category whose
-`required_layers` includes `mutation` must have at least one selected causal
-mutant with non-empty `changed_stages` and structured `expected_mismatches`.
-The subgate emits a deterministic category-to-mutant census; uncovered
-required categories cannot be exempted, baselined, excepted, or inline-ignored.
-
-For a completion claim, run the semantic gate, generate the retained record, verify
-it, and then run the complete gate:
-
-```bash
-make check-goplint-soundness-semantic
-make generate-goplint-clean-tree-evidence
-make check-goplint-clean-tree-evidence
-make check-goplint-soundness-complete
-```
-
-Generation consumes the reviewed `clean-tree-v5.paths` and
-`clean-tree-v5.json` inputs, invokes the `semantic` profile to avoid recursive
-freshness verification, and writes only the retained `clean-tree-run.v5.json`
-dual-digest record (a retained v3 record is rejected with an explicit
-migration notice). During the iteration loop, and never for a completion claim,
-`make generate-goplint-clean-tree-evidence-reusing` admits an aggregate report
-the caller already retained instead of re-executing it. Admission requires the
-report to bind the synthetic tree (profile, byte-equal manifest digest, exact
-registration census, and recomputed workspace digest, which itself covers the
-tracked registry file) and requires the companion `<report>.binding.json` that
-`cmd/soundness-gate` writes to pin the report's canonical decoded form, the
-registry byte digest,
-and the producing Go toolchain, which must equal the generating process's
-toolchain. Any mismatch fails closed with the mismatch named and never falls
-back to re-execution. Such a record carries
-`provenance.kind: "reused-aggregate"`, which the freshness verifier refuses
-without `-allow-reused-aggregate` and which may never be re-bound, so the
-`complete` profile still requires fresh aggregate execution. Assign
-`GOPLINT_SOUNDNESS_REPORT_PATH` per command, never `export` it: the report
-writer is exclusive, so a still-exported value makes every later aggregate run
-fail on the existing file after burning its full runtime. When only
-documentation-class prose drifted since a
-valid record, `make rebind-goplint-clean-tree-evidence` re-binds it in seconds:
-both tree digests are recomputed, task ledgers and the diff census are
-revalidated, and the aggregate report is carried forward with re-bound
-provenance; semantic-content drift makes re-binding fail closed naming the
-drifted paths. Missing or stale retained evidence is blocking and cannot be
-baselined, excepted, or inline-ignored.
-
-The routed command uses the versioned four-class ownership manifest
-(`spec/soundness-ownership.v2.json`): `documentation`, `consumer`, `harness`,
-and `analyzer-semantics` path classes map to the `documentation`, `consumer`,
-`harness`, and `semantic` profiles, the highest class in the diff wins, and
-unknown or ambiguous change context fails closed to `semantic`. The
-documentation tier runs only the static `cmd/docs-guard` anchoring validator;
-the harness tier adds `module-tests` and `harness-parity` to the consumer
-surface and never substitutes for semantic assurance. The default executor is
-the immutable, resource-aware parallel planner. Consumer smoke is
-deliberately one-sample and is not certification; only semantic/complete runs
-support analyzer-soundness or exact-tree completion claims. See
-[`../../docs/goplint/soundness-gate-execution.md`](docs/goplint/soundness-gate-execution.md)
-for resource overrides, timing refresh, plan/bundle schemas, CI reproduction,
-telemetry fields, and failure diagnostics.
-
-The local plan gives the short runner-class-calibrated algorithm certification
-the full CPU budget. The analyzer race/repeat census executes as six
-deterministic four-CPU work groups (`race-repeat-1` through `race-repeat-6`)
-that partition every plan work unit exactly once by descending effective
-weight; the supporting-package population is its own work unit. The
-deterministic scheduler admits larger reservations before small work can
-fragment the runner. Distributed CI runs each group and phase on an
-independent four-CPU worker so no unit depends on a runner larger than the
-hosted class. Worker bundle v2 timestamps and content-binds its embedded
-report plus shared-audit digest; aggregation retains both the canonical report
-and versioned telemetry. Scheduled and release events force completion. The
-migration-era legacy serial comparison lane was removed after hosted parity
-and wall-time acceptance were recorded in
-[`../../docs/goplint/soundness-gate-performance.md`](docs/goplint/soundness-gate-performance.md).
+`make check-goplint-soundness` orchestrates the 6 non-overlapping gates
+(`test-race`, `check-goplint-protocol-oracle-scheduled`,
+`check-goplint-determinism`, `check-goplint-targeted-mutation`,
+`check-goplint-dogfood`, and `check-goplint-benchmarks`). Targeted mutation
+consumes `testdata/mutation/profiles/blocking-v2.json` and requires causal
+assertion-level mismatch kills. See
+[`docs/goplint/soundness-gate-execution.md`](docs/goplint/soundness-gate-execution.md)
+and [`docs/goplint/soundness-gate-performance.md`](docs/goplint/soundness-gate-performance.md)
+for gate details and performance thresholds.
 
 ## Testing Parallelism
 
@@ -201,7 +111,7 @@ Each diagnostic emitted by the analyzer carries a `category` field (visible in `
 | `overdue-review` | `--audit-review-dates` | Exception with `review_after` date that has passed |
 | `unknown-directive` | (always active) | Unrecognized key in `//goplint:` directive (typo detection) |
 
-The `--check-all` flag enables `--check-validate`, `--check-stringer`, `--check-constructors`, `--check-constructor-sig`, `--check-func-options`, `--check-immutability`, `--check-struct-validate`, `--check-cast-validation`, `--check-validate-usage`, `--check-constructor-error-usage`, `--check-constructor-validates`, `--check-validate-delegation`, `--check-nonzero`, `--check-use-before-validate`, `--check-constructor-return-error`, `--check-redundant-conversion`, `--check-boundary-request-validation`, `--check-cross-platform-paths`, `--check-pathmatrix-divergent`, `--check-command-waitdelay`, `--check-cue-fed-path-native-clean`, `--check-path-boundary-prefix`, `--check-volume-mount-host-toslash`, and `--check-cobra-command-context` in a single invocation. `--check-all` includes the canonical protocol checks. Deliberately excludes `--audit-exceptions` and `--audit-review-dates` (config maintenance tools enforced by `make check-goplint-exceptions`), `--check-enum-sync` (requires per-type opt-in directive and CUE schema files), and `--suggest-validate-all` (advisory mode).
+The `--check-all` flag enables `--check-validate`, `--check-stringer`, `--check-constructors`, `--check-constructor-sig`, `--check-func-options`, `--check-immutability`, `--check-struct-validate`, `--check-cast-validation`, `--check-validate-usage`, `--check-constructor-error-usage`, `--check-constructor-validates`, `--check-validate-delegation`, `--check-nonzero`, `--check-use-before-validate`, `--check-constructor-return-error`, `--check-redundant-conversion`, `--check-boundary-request-validation`, `--check-cross-platform-paths`, `--check-pathmatrix-divergent`, `--check-test-home-env`, `--check-command-waitdelay`, `--check-cue-fed-path-native-clean`, `--check-path-boundary-prefix`, `--check-volume-mount-host-toslash`, `--check-cobra-command-context`, and `--check-path-domain-native-filepath` in a single invocation (`--check-all` expands every `modeFlagSpecs` entry with `includeInCheckAll: true`). Deliberately excludes `--audit-exceptions` and `--audit-review-dates` (config maintenance tools enforced by `make check-goplint-exceptions`), `--check-enum-sync` (requires per-type opt-in directive and CUE schema files), and `--suggest-validate-all` (advisory mode).
 
 ## Architecture
 
@@ -237,7 +147,7 @@ The `--check-all` flag enables `--check-validate`, `--check-stringer`, `--check-
 │   └── testdata/src/               # analysistest fixture packages
 ```
 
-**Separate Go module**: `` has its own `go.mod` to avoid adding `golang.org/x/tools` and `github.com/BurntSushi/toml` to the main project's dependencies.
+**Separate Go module**: `goplint` has its own `go.mod` to avoid adding `golang.org/x/tools` and `github.com/BurntSushi/toml` to the main project's dependencies.
 
 ## What Gets Flagged
 
@@ -449,11 +359,11 @@ When adding a new type that holds a CUE-fed forward-slash path, add the directiv
 
 ## Supplementary Modes
 
-Nineteen additional analysis modes complement the primary primitive detection:
+Supplementary analysis modes complement the primary primitive detection (run `./bin/goplint -help` or see `modeFlagSpecs` in `goplint/flags.go` for the authoritative flag list):
 
 ### `--check-all`
 
-Enables all DDD compliance checks (`--check-validate`, `--check-stringer`, `--check-constructors`, `--check-constructor-sig`, `--check-func-options`, `--check-immutability`, `--check-struct-validate`, `--check-cast-validation`, `--check-validate-usage`, `--check-constructor-error-usage`, `--check-constructor-validates`, `--check-validate-delegation`, `--check-nonzero`, `--check-use-before-validate`, `--check-constructor-return-error`, `--check-redundant-conversion`, `--check-boundary-request-validation`, `--check-cross-platform-paths`, `--check-pathmatrix-divergent`, `--check-command-waitdelay`, `--check-cue-fed-path-native-clean`, `--check-path-boundary-prefix`, `--check-volume-mount-host-toslash`, `--check-cobra-command-context`) in a single invocation. This is the recommended flag for comprehensive DDD compliance checks. Deliberately excludes `--audit-exceptions` and `--audit-review-dates` (config maintenance tools enforced by `make check-goplint-exceptions`), `--check-enum-sync` (requires per-type opt-in directive and CUE schema files), and `--suggest-validate-all` (advisory mode).
+Enables all DDD compliance checks (`--check-validate`, `--check-stringer`, `--check-constructors`, `--check-constructor-sig`, `--check-func-options`, `--check-immutability`, `--check-struct-validate`, `--check-cast-validation`, `--check-validate-usage`, `--check-constructor-error-usage`, `--check-constructor-validates`, `--check-validate-delegation`, `--check-nonzero`, `--check-use-before-validate`, `--check-constructor-return-error`, `--check-redundant-conversion`, `--check-boundary-request-validation`, `--check-cross-platform-paths`, `--check-pathmatrix-divergent`, `--check-test-home-env`, `--check-command-waitdelay`, `--check-cue-fed-path-native-clean`, `--check-path-boundary-prefix`, `--check-volume-mount-host-toslash`, `--check-cobra-command-context`, `--check-path-domain-native-filepath`) in a single invocation. This is the recommended flag for comprehensive DDD compliance checks. Deliberately excludes `--audit-exceptions` and `--audit-review-dates` (config maintenance tools enforced by `make check-goplint-exceptions`), `--check-enum-sync` (requires per-type opt-in directive and CUE schema files), and `--suggest-validate-all` (advisory mode).
 
 ### `--audit-exceptions`
 
@@ -803,55 +713,16 @@ Run `make update-baseline` after:
 - Adding new exceptions to `exceptions.toml`
 - Intentionally adding code that uses primitives at boundaries
 
-### CI integration
+### Verification and Gate Architecture
 
-The `goplint-plan`, bounded `goplint-workers`, and `goplint-aggregate` jobs in
-`lint.yml` are required checks. The plan job classifies the change (pull
-requests from the cumulative base-to-head diff, push-to-main from the push
-diff; schedule, release, and dispatch events force `complete`), emits an
-immutable plan, and produces the canonical repository audit once. A
-documentation-class diff runs docs-guard in the plan job and skips the worker
-and aggregation jobs entirely. Matrix
-workers execute exact plan units and upload bound bundles; the aggregate job
-recomputes the shared-audit and embedded-report digests, rejects missing,
-duplicate, foreign, stale, or partial results, and uploads the report plus
-telemetry. The migration-era `goplint-legacy-reference` and `goplint-parity`
-jobs were removed after `soundness-report-compare` established byte-identical
-normalized evidence between the distributed lane and the hosted serial
-reference and the recorded wall-time acceptance passed;
-`cmd/soundness-report-compare` remains available for local parity diagnosis
-against the `plan-serial` executor. The
-scheduled oracle workflow runs its manifest-derived strict superset separately.
+All soundness and repository-hygiene gates run from [`Makefile`](Makefile):
 
-### Pre-commit hook
+- `make check-goplint-soundness`: executes all 6 non-overlapping gates in sequence (`test-race`, `check-goplint-protocol-oracle-scheduled`, `check-goplint-determinism`, `check-goplint-targeted-mutation`, `check-goplint-dogfood`, and `check-goplint-benchmarks`).
+- `make check-baseline` and `make check-goplint-exceptions`: standalone `cmd/repository-audit` checks also covered by `make check-goplint-dogfood` using a single shared scan.
+- `make lint`, `make check-file-length`, `make license-check`, `make check-windows-build`: static linting, 1000-line cap, SPDX headers, and `windows/amd64` cross-compile + vet.
 
-The consolidated local hook (`goplint-behavior`) runs
-`make check-goplint-soundness-routed`
-(`scripts/check-routed-soundness.sh`) and is capped below the
-semantic tier: documentation diffs run docs-guard, consumer diffs execute one
-shared repository audit, and harness or analyzer-semantics diffs run the
-consumer tier locally while printing the authoritative CI tier and the
-explicit Make targets to run it by hand. `GOPLINT_FORCE_SEMANTIC=1` escalates
-any routed profile except `complete` to `semantic`, locally and in the CI
-plan job (one-release migration escape hatch). Install with
-`pre-commit install`.
-
-The retained exact-tree record is a completion artifact, not an ordinary CI
-input. Generate it from the reviewed temporary-index synthetic tree using the
-semantic profile (or re-bind it after prose-only drift with
-`make rebind-goplint-clean-tree-evidence`), verify it with
-`make check-goplint-clean-tree-evidence`, then run
-`make check-goplint-soundness-complete`. Never make record generation invoke
-the complete profile: that would recurse into the record's own freshness
-check. `make generate-goplint-clean-tree-evidence-reusing` may consume an
-aggregate report the caller already retained for the same content instead of
-re-executing the semantic profile, but only under tree binding plus the
-companion `<report>.binding.json` that pins the report's canonical decoded
-form, the registry byte digest, and the producing toolchain. The record it writes carries
-`provenance.kind: "reused-aggregate"`: the freshness verifier refuses that kind
-unless `-allow-reused-aggregate` is passed, re-binding refuses to carry it
-forward, and the `clean-tree-freshness` subgate never opts in — so reuse is a
-local iteration aid and never a completion or release claim.
+See [`docs/goplint/soundness-gate-execution.md`](docs/goplint/soundness-gate-execution.md)
+and [`docs/goplint/evidence-index.md`](docs/goplint/evidence-index.md).
 
 ## Gotchas
 
@@ -903,11 +774,7 @@ local iteration aid and never a completion or release claim.
   an AST assignment scanner or unconditional defer-node validation shortcut.
 - **UBV closure ordering semantics**: Deferred `Validate()` runs at function
   return and therefore does not retroactively protect an earlier use.
-- **Evidence credit is executable**: `spec/semantic-evidence.v2.json` names
-  exact category/layer tests and expected observations; the census accepts only
-  observations emitted by those executions. `spec/soundness-gate.v1.json`
-  binds exact command vectors and populations. Marker strings, lexical symbol
-  reachability, nonempty corpora, and successful no-op recipes are not proof.
+- **Evidence and mutation contracts**: `spec/semantic-rules.v1.json` declares every semantic category, family, and oracle strategy; `testdata/mutation/profiles/blocking-v2.json` and `testdata/mutation/soundness-mutants-v2.json` drive causal mutation killing via `make check-goplint-targeted-mutation`.
 - **No-return terminal paths**: Leaf CFG blocks ending in no-return calls (`panic`, `os.Exit`, `runtime.Goexit`, `log.Fatal*`, `testing.FailNow/Fatal*`) are treated as terminating paths, not implicit return paths. They must not trigger unvalidated-cast or constructor-validates path-to-return findings.
 - **Method-value Validate tracking**: Protocol analysis and constructor-validates recognize `Validate` method values (`vf := x.Validate; vf()`) including simple alias chains (`alias := vf; alias()`). Storing a method value without calling it does not count as validation.
 - **Method-expression Validate tracking**: Protocol analysis also recognizes method expressions (`vf := Type.Validate; vf(x)`) by mapping the first call argument as the receiver for Validate matching.
@@ -943,7 +810,7 @@ local iteration aid and never a completion or release claim.
 ## Test Architecture
 
 - **Unit tests** (`config_test.go`, `typecheck_test.go`, `inspect_test.go`): White-box (same package), test all helper functions in isolation
-- **E2E analysistest** (`analyzer_test.go`): Runs analyzer against 10 fixture packages in `testdata/src/`
+- **E2E analysistest** (`analyzer_test.go`): Runs analyzer against fixture packages in `testdata/src/`
 - **Integration tests** (`integration_test.go`): Exercises full pipeline with TOML config loaded and supplementary modes. Tests run in parallel using per-test analyzer harnesses plus a bounded `analysistest` limiter. Covers:
   - `TestAnalyzerWithConfig` — TOML exception patterns
   - `TestAnalyzerWithRealExceptionsToml` — real `exceptions.toml` parse validation

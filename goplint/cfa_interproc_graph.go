@@ -53,11 +53,19 @@ type interprocEdge struct {
 	PredicateProvenance []string
 }
 
+type interprocReturnIndexKey struct {
+	callSite   string
+	calleeFunc string
+}
+
 type interprocSupergraph struct {
 	Nodes                 map[string]interprocNodeID
 	NodeAST               map[string]ast.Node
 	CallEvents            map[string]protocolCallEvent
 	Edges                 []interprocEdge
+	outgoingByNode        map[string][]interprocEdge                  //plint:ignore -- internal adjacency index
+	returnsByCallSite     map[interprocReturnIndexKey][]interprocEdge //plint:ignore -- internal adjacency index
+	indexedEdgeCount      int
 	terminalCFGNodes      map[string]bool
 	functionExitNodes     map[string]bool
 	nonReturningNodes     map[string]bool
@@ -113,6 +121,35 @@ func (graph *interprocSupergraph) addEdge(edge interprocEdge) {
 	graph.addNode(edge.From, nil)
 	graph.addNode(edge.To, nil)
 	graph.Edges = append(graph.Edges, edge)
+	// Invalidate prebuilt indices so callers appending ad-hoc edges fall back
+	// to scanning Edges rather than reading stale maps.
+	graph.outgoingByNode = nil
+	graph.returnsByCallSite = nil
+	graph.indexedEdgeCount = 0
+}
+
+func (graph *interprocSupergraph) buildEdgeIndex() {
+	if graph == nil || len(graph.Edges) == 0 {
+		if graph != nil {
+			graph.outgoingByNode = nil
+			graph.returnsByCallSite = nil
+			graph.indexedEdgeCount = 0
+		}
+		return
+	}
+	outgoing := make(map[string][]interprocEdge, len(graph.Edges))
+	returns := make(map[interprocReturnIndexKey][]interprocEdge)
+	for _, edge := range graph.Edges {
+		fromKey := edge.From.Key()
+		outgoing[fromKey] = append(outgoing[fromKey], edge)
+		if edge.Kind == interprocEdgeReturn {
+			retKey := interprocReturnIndexKey{callSite: edge.CallSite, calleeFunc: edge.From.FuncKey}
+			returns[retKey] = append(returns[retKey], edge)
+		}
+	}
+	graph.outgoingByNode = outgoing
+	graph.returnsByCallSite = returns
+	graph.indexedEdgeCount = len(graph.Edges)
 }
 
 func (graph interprocSupergraph) outgoing(from interprocNodeID) []interprocEdge {
@@ -131,13 +168,22 @@ func (graph interprocSupergraph) outgoingWithControl(
 		return nil, false
 	}
 	key := from.Key()
-	out := make([]interprocEdge, 0)
-	for _, edge := range graph.Edges {
-		if feasibilityDeadlineReached(control) {
-			return nil, true
+	var out []interprocEdge
+	if graph.outgoingByNode != nil && graph.indexedEdgeCount == len(graph.Edges) {
+		candidates := graph.outgoingByNode[key]
+		if len(candidates) == 0 {
+			return nil, false
 		}
-		if edge.From.Key() == key {
-			out = append(out, edge)
+		out = append([]interprocEdge(nil), candidates...)
+	} else {
+		out = make([]interprocEdge, 0)
+		for _, edge := range graph.Edges {
+			if feasibilityDeadlineReached(control) {
+				return nil, true
+			}
+			if edge.From.Key() == key {
+				out = append(out, edge)
+			}
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -235,6 +281,7 @@ func buildInterprocSupergraphForProcedure(
 	summary, ok := appendInterprocProcedureGraph(
 		pass, procedure, &graph, cache, mayReturn, noReturnCalls, predicateValues,
 	)
+	graph.buildEdgeIndex()
 	return graph, summary.entry, ok
 }
 
@@ -293,7 +340,8 @@ func appendInterprocProcedureGraph(
 		summary.building = false
 	}()
 
-	cfg := buildProtocolCFG(pass, procedure.Body, noReturnCalls.ssa)
+	procNoReturnCalls := newNoReturnCallResolver(pass, procedure.Body, noReturnCalls.ssa)
+	cfg := buildProtocolCFG(pass, procedure.Body, procNoReturnCalls.ssa)
 	if cfg == nil || len(cfg.Blocks) == 0 {
 		return interprocFunctionSummary{}, false
 	}
@@ -332,7 +380,7 @@ func appendInterprocProcedureGraph(
 	var exits []interprocNodeID
 	if returns, known := mayReturn[funcKey]; !known || returns {
 		exits = interprocFunctionCFGExits(
-			pass, funcKey, procedure.Function, cfg.Blocks, blockEntryNode, noReturnCalls, graph.callEventIndex,
+			pass, funcKey, procedure.Function, cfg.Blocks, blockEntryNode, procNoReturnCalls, graph.callEventIndex,
 		)
 	}
 	summary.entry = entry
@@ -382,9 +430,31 @@ func appendInterprocProcedureGraph(
 					graph,
 					cache,
 					mayReturn,
-					noReturnCalls,
+					procNoReturnCalls,
 					predicateValues,
 				)
+				if event.ShortCircuitConditional {
+					joinNode := interprocNodeID{
+						FuncKey:     funcKey,
+						BlockIndex:  block.Index,
+						NodeIndex:   idx,
+						CallOrdinal: ordinal + 1,
+						Kind:        interprocNodeKindCFG,
+					}
+					var joinAST ast.Node
+					if _, isRet := node.(*ast.ReturnStmt); isRet {
+						joinAST = node
+					}
+					graph.addNode(joinNode, joinAST)
+					// Bypass edge represents short-circuit skip of this RHS call.
+					graph.addEdge(interprocEdge{From: continuationNode, To: joinNode, Kind: interprocEdgeIntra})
+					if returns {
+						graph.addEdge(interprocEdge{From: retNode, To: joinNode, Kind: interprocEdgeIntra})
+					}
+					continuationNode = joinNode
+					canContinue = true
+					continue
+				}
 				if !returns {
 					canContinue = false
 					break
@@ -445,7 +515,20 @@ func appendInterprocCallEvent(
 		return true
 	}
 	if protocolCallIsBuiltin(event) {
-		if event.Builtin == "panic" || !callMayReturn(pass, event.Call, noReturnCalls) {
+		if event.Builtin == "panic" {
+			if noReturnCalls.hasDeferredRecover {
+				if graph.terminalCFGNodes == nil {
+					graph.terminalCFGNodes = make(map[string]bool)
+				}
+				graph.terminalCFGNodes[callNode.Key()] = true
+				graph.functionExitNodes[callNode.Key()] = true
+				return false
+			}
+			graph.nonReturningNodes[callNode.Key()] = true
+			return false
+		}
+		builtinReturns := callMayReturn(pass, event.Call, noReturnCalls)
+		if !builtinReturns {
 			graph.nonReturningNodes[callNode.Key()] = true
 			return false
 		}
@@ -508,7 +591,7 @@ func appendInterprocCallEvent(
 		}
 	}
 	if function := calledFunctionObject(pass, event.Call); function != nil {
-		if declaration := findFuncDeclForObject(pass, function); declaration != nil && declaration.Body != nil {
+		if declaration := findFuncDeclForObjectWithSSA(pass, noReturnCalls.ssa, function); declaration != nil && declaration.Body != nil {
 			calleeSummary, ok := appendInterprocFunctionGraph(
 				pass, declaration, graph, cache, mayReturn, noReturnCalls, predicateValues,
 			)
@@ -565,10 +648,21 @@ func unresolvedCallOutcomeReason(pass *analysis.Pass, call *ast.CallExpr) pathOu
 }
 
 func computeProtocolMayReturn(pass *analysis.Pass, noReturnCalls noReturnCallResolver) map[string]bool {
-	functions := make(map[string]*ast.FuncDecl)
 	if pass == nil {
 		return map[string]bool{}
 	}
+	if noReturnCalls.ssa != nil && noReturnCalls.ssa.pass == pass {
+		noReturnCalls.ssa.mayReturnOnce.Do(func() {
+			noReturnCalls.ssa.mayReturn = computeProtocolMayReturnUncached(pass, noReturnCalls)
+		})
+		return noReturnCalls.ssa.mayReturn
+	}
+	return computeProtocolMayReturnUncached(pass, noReturnCalls)
+}
+
+//plint:ignore -- internal may-return cache
+func computeProtocolMayReturnUncached(pass *analysis.Pass, noReturnCalls noReturnCallResolver) map[string]bool {
+	functions := make(map[string]*ast.FuncDecl)
 	for _, file := range pass.Files {
 		for _, declaration := range file.Decls {
 			fn, ok := declaration.(*ast.FuncDecl)
@@ -609,12 +703,13 @@ func protocolFunctionHasReturningPath(
 	if pass == nil || fn == nil || fn.Body == nil {
 		return false
 	}
+	fnNoReturnCalls := newNoReturnCallResolver(pass, fn.Body, noReturnCalls.ssa)
 	callReturns := func(call *ast.CallExpr) bool {
-		if !callMayReturn(pass, call, noReturnCalls) {
+		if !callMayReturn(pass, call, fnNoReturnCalls) {
 			return false
 		}
 		if object := calledFunctionObject(pass, call); object != nil {
-			if callee := findFuncDeclForObject(pass, object); callee != nil {
+			if callee := findFuncDeclForObjectWithSSA(pass, fnNoReturnCalls.ssa, object); callee != nil {
 				return mayReturn[interprocFunctionKey(pass, callee)]
 			}
 		}
@@ -628,6 +723,10 @@ func protocolFunctionHasReturningPath(
 		returns := true
 		for _, call := range protocolOrderedCallsInNode(block.Nodes[len(block.Nodes)-1]) {
 			if !callReturns(call) {
+				if isRecoveredPanicCall(pass, call, fnNoReturnCalls) {
+					returns = true
+					break
+				}
 				returns = false
 				break
 			}
@@ -671,7 +770,19 @@ func interprocFunctionCFGExits(
 			nonReturning := false
 			events := callEvents.eventsForProcedureNode(pass, funcKey, caller, block.Nodes[lastIndex])
 			for ordinal, event := range events {
+				if event.ShortCircuitConditional {
+					// Short-circuit bypass path can still exit this leaf block even if
+					// a conditional RHS call does not return.
+					kind = interprocNodeKindCFG
+					callOrdinal = ordinal + 1
+					continue
+				}
 				if event.Phase == protocolCallEventSync && !callMayReturn(pass, event.Call, noReturnCalls) {
+					if event.Builtin == "panic" && noReturnCalls.hasDeferredRecover {
+						kind = interprocNodeKindCall
+						callOrdinal = ordinal
+						break
+					}
 					nonReturning = true
 					break
 				}

@@ -46,14 +46,22 @@ func inspectRedundantConversions(
 			return true
 		}
 
-		// Step 1: Is the outer call a type conversion?
+		if hasIgnoreAtPos(pass, outerCall.Pos()) {
+			return true
+		}
+
+		// Step 1: Is the outer call a type conversion to a named type?
 		outerTV, ok := pass.TypesInfo.Types[outerCall.Fun]
 		if !ok || !outerTV.IsType() {
 			return true
 		}
+		outerTarget := types.Unalias(outerTV.Type)
+		if _, isNamed := outerTarget.(*types.Named); !isNamed {
+			return true
+		}
 
 		// Step 2: Is the single argument also a type conversion?
-		innerCall, ok := outerCall.Args[0].(*ast.CallExpr)
+		innerCall, ok := stripParens(outerCall.Args[0]).(*ast.CallExpr)
 		if !ok || len(innerCall.Args) != 1 {
 			return true
 		}
@@ -80,12 +88,12 @@ func inspectRedundantConversions(
 			return true
 		}
 
-		// Step 5: Do the outer target and inner argument share the same
-		// underlying type? If so, the intermediate basic-type hop is
-		// redundant — the outer conversion can accept the inner argument
-		// directly.
-		outerTarget := types.Unalias(outerTV.Type)
-		if !types.Identical(outerTarget.Underlying(), innerArgResolved.Underlying()) {
+		// Step 5: Do the outer target, inner basic type, and inner argument
+		// all share the exact same underlying type? If the intermediate basic
+		// conversion narrows, widens, or truncates (e.g., B(int32(a)) or
+		// F2(int(x))), removing it would change program semantics.
+		if !types.Identical(innerBasic, outerTarget.Underlying()) ||
+			!types.Identical(outerTarget.Underlying(), innerArgResolved.Underlying()) {
 			return true
 		}
 

@@ -24,10 +24,7 @@ import (
 //   - _, err := NewFoo() where the value is blanked but error is captured
 //   - Calls inside closures (consistent with other modes)
 func inspectConstructorErrorUsage(pass *analysis.Pass, fn *ast.FuncDecl, cfg *ExceptionConfig, bl *BaselineConfig) {
-	if fn.Body == nil {
-		return
-	}
-	if shouldSkipFunc(fn) {
+	if fn.Body == nil || shouldSkipFunc(fn) || hasIgnoreDirective(fn.Doc, nil) {
 		return
 	}
 
@@ -38,7 +35,7 @@ func inspectConstructorErrorUsage(pass *analysis.Pass, fn *ast.FuncDecl, cfg *Ex
 }
 
 // inspectConstructorErrorUsageInBody checks a block statement for constructor
-// calls with blanked error returns. Closures are analyzed independently.
+// calls with blanked or discarded error returns. Closures are analyzed independently.
 func inspectConstructorErrorUsageInBody(
 	pass *analysis.Pass,
 	body *ast.BlockStmt,
@@ -46,6 +43,7 @@ func inspectConstructorErrorUsageInBody(
 	cfg *ExceptionConfig,
 	bl *BaselineConfig,
 ) {
+	parentMap := buildParentMap(body)
 	ast.Inspect(body, func(n ast.Node) bool {
 		// Analyze closure bodies independently.
 		if lit, ok := n.(*ast.FuncLit); ok {
@@ -53,61 +51,38 @@ func inspectConstructorErrorUsageInBody(
 			return false
 		}
 
-		assign, ok := n.(*ast.AssignStmt)
-		if ok {
-			// Look at each RHS expression for constructor calls.
-			for _, rhs := range assign.Rhs {
-				call, ok := rhs.(*ast.CallExpr)
-				if !ok {
-					continue
-				}
-
-				ctorName := constructorCallName(call)
-				if ctorName == "" {
-					continue
-				}
-
-				if !returnsErrorLast(pass, call) {
-					continue
-				}
-
-				if !isErrorReturnBlanked(assign, call) {
-					continue
-				}
-
-				reportConstructorErrorUsageFinding(pass, call.Pos(), qualFuncName, ctorName, cfg, bl)
-			}
-			return true
-		}
-
-		valueSpec, ok := n.(*ast.ValueSpec)
+		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
 
-		// Handle var declarations:
-		//   var v, _ = NewFoo(...)
-		//   var _, err = NewFoo(...)
-		for _, rhs := range valueSpec.Values {
-			call, ok := rhs.(*ast.CallExpr)
-			if !ok {
-				continue
-			}
+		ctorName := constructorCallName(call)
+		if ctorName == "" || !returnsErrorLast(pass, call) || hasIgnoreAtPos(pass, call.Pos()) {
+			return true
+		}
 
-			ctorName := constructorCallName(call)
-			if ctorName == "" {
-				continue
+		var topExpr ast.Expr = call
+		parent := parentMap[call]
+		for {
+			paren, isParen := parent.(*ast.ParenExpr)
+			if !isParen {
+				break
 			}
+			topExpr = paren
+			parent = parentMap[paren]
+		}
 
-			if !returnsErrorLast(pass, call) {
-				continue
-			}
-
-			if !isErrorReturnBlankedValueSpec(valueSpec, call) {
-				continue
-			}
-
+		switch p := parent.(type) {
+		case *ast.ExprStmt, *ast.DeferStmt, *ast.GoStmt:
 			reportConstructorErrorUsageFinding(pass, call.Pos(), qualFuncName, ctorName, cfg, bl)
+		case *ast.AssignStmt:
+			if isErrorReturnBlanked(p, topExpr) {
+				reportConstructorErrorUsageFinding(pass, call.Pos(), qualFuncName, ctorName, cfg, bl)
+			}
+		case *ast.ValueSpec:
+			if isErrorReturnBlankedValueSpec(p, topExpr) {
+				reportConstructorErrorUsageFinding(pass, call.Pos(), qualFuncName, ctorName, cfg, bl)
+			}
 		}
 
 		return true
@@ -116,7 +91,7 @@ func inspectConstructorErrorUsageInBody(
 
 // isErrorReturnBlankedValueSpec reports whether the constructor call's error
 // return is assigned to a blank identifier in a var declaration ValueSpec.
-func isErrorReturnBlankedValueSpec(valueSpec *ast.ValueSpec, call *ast.CallExpr) bool {
+func isErrorReturnBlankedValueSpec(valueSpec *ast.ValueSpec, call ast.Expr) bool {
 	// Multi-value return assigned from a single RHS call.
 	// Pattern: var result, _ = NewFoo(...)
 	if len(valueSpec.Values) == 1 && valueSpec.Values[0] == call && len(valueSpec.Names) >= 2 {
@@ -139,63 +114,42 @@ func isErrorReturnBlankedValueSpec(valueSpec *ast.ValueSpec, call *ast.CallExpr)
 // expression calls (pkg.NewFoo, receiver.NewFoo).
 // Returns "" if the function name doesn't start with "New".
 func constructorCallName(call *ast.CallExpr) string {
-	switch fn := call.Fun.(type) {
-	case *ast.Ident:
-		if len(fn.Name) > 3 && fn.Name[:3] == "New" {
-			return fn.Name
-		}
-	case *ast.SelectorExpr:
-		if len(fn.Sel.Name) > 3 && fn.Sel.Name[:3] == "New" {
-			return fn.Sel.Name
+	expr := stripParens(call.Fun)
+	for {
+		switch fn := expr.(type) {
+		case *ast.IndexExpr:
+			expr = stripParens(fn.X)
+		case *ast.IndexListExpr:
+			expr = stripParens(fn.X)
+		case *ast.Ident:
+			if len(fn.Name) > 3 && fn.Name[:3] == "New" {
+				return fn.Name
+			}
+			return ""
+		case *ast.SelectorExpr:
+			if len(fn.Sel.Name) > 3 && fn.Sel.Name[:3] == "New" {
+				return fn.Sel.Name
+			}
+			return ""
+		default:
+			return ""
 		}
 	}
-	return ""
 }
 
 // returnsErrorLast reports whether the called function returns at least 2
 // values with the last being the error type. Uses the type checker to
 // resolve the function's signature.
 func returnsErrorLast(pass *analysis.Pass, call *ast.CallExpr) bool {
-	// Resolve the function's type via the type checker.
-	var sig *types.Signature
-
-	switch fn := call.Fun.(type) {
-	case *ast.Ident:
-		obj := pass.TypesInfo.Uses[fn]
-		if obj == nil {
-			return false
-		}
-		s, ok := obj.Type().(*types.Signature)
-		if !ok {
-			return false
-		}
-		sig = s
-	case *ast.SelectorExpr:
-		sel := pass.TypesInfo.Selections[fn]
-		if sel != nil {
-			// Method call via receiver.
-			s, ok := sel.Type().(*types.Signature)
-			if !ok {
-				return false
-			}
-			sig = s
-		} else {
-			// Qualified package call (pkg.NewFoo).
-			obj := pass.TypesInfo.Uses[fn.Sel]
-			if obj == nil {
-				return false
-			}
-			s, ok := obj.Type().(*types.Signature)
-			if !ok {
-				return false
-			}
-			sig = s
-		}
-	default:
+	if pass == nil || pass.TypesInfo == nil || call == nil {
 		return false
 	}
-
-	if sig == nil {
+	sigType := pass.TypesInfo.TypeOf(call.Fun)
+	if sigType == nil {
+		return false
+	}
+	sig, ok := types.Unalias(sigType).(*types.Signature)
+	if !ok || sig == nil {
 		return false
 	}
 
@@ -211,7 +165,7 @@ func returnsErrorLast(pass *analysis.Pass, call *ast.CallExpr) bool {
 // isErrorReturnBlanked reports whether the error return (last LHS entry)
 // of a constructor call is assigned to a blank identifier (_) in the
 // given assignment statement.
-func isErrorReturnBlanked(assign *ast.AssignStmt, call *ast.CallExpr) bool {
+func isErrorReturnBlanked(assign *ast.AssignStmt, call ast.Expr) bool {
 	// For multi-value returns assigned via a single RHS expression,
 	// the LHS has multiple entries and the RHS has one entry.
 	if len(assign.Rhs) == 1 && assign.Rhs[0] == call && len(assign.Lhs) >= 2 {

@@ -44,8 +44,8 @@ type protocolProcedureIndex struct {
 }
 
 func buildProtocolProcedureIndex(pass *analysis.Pass, ssaRes *ssaResult) protocolProcedureIndex {
-	if ssaRes == nil {
-		return buildProtocolProcedureIndexUncached(pass, nil)
+	if ssaRes == nil || ssaRes.pass != pass {
+		return buildProtocolProcedureIndexUncached(pass, ssaRes)
 	}
 	ssaRes.procedureIndexOnce.Do(func() {
 		ssaRes.procedureIndex = buildProtocolProcedureIndexUncached(pass, ssaRes)

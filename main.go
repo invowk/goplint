@@ -278,12 +278,16 @@ func generateBaselineWithRunner(
 // removing -update-baseline and ensuring -json is present.
 func buildSubprocessArgs(args []string) []string {
 	filtered := removeFlagWithOptionalValue(args, "update-baseline", false)
+	filtered = removeFlagWithOptionalValue(filtered, "baseline", false)
 	return filterAndEnsureFlags(filtered, func(string) bool { return false }, []string{"-json"})
 }
 
-// hasFlag checks if any CLI arg matches the given flag name (with or without leading dashes).
+// hasFlag checks if any CLI arg matches the given flag name before "--".
 func hasFlag(args []string, flagName string) bool {
 	for i := range args {
+		if args[i] == "--" {
+			break
+		}
 		matched, value, hasInlineValue := parseFlagToken(args[i], flagName)
 		if !matched {
 			continue
@@ -296,7 +300,7 @@ func hasFlag(args []string, flagName string) bool {
 			return parsed
 		}
 		if i+1 < len(args) {
-			if parsed, err := strconv.ParseBool(args[i+1]); err == nil {
+			if parsed, ok := parseExplicitBoolToken(args[i+1]); ok {
 				return parsed
 			}
 		}
@@ -305,16 +309,30 @@ func hasFlag(args []string, flagName string) bool {
 	return false
 }
 
-// hasFlagToken reports whether flagName appears in args in any supported form:
-// -flag, --flag, -flag=value, --flag=value.
+// hasFlagToken reports whether flagName appears in args before "--" in any
+// supported form: -flag, --flag, -flag=value, --flag=value.
 func hasFlagToken(args []string, flagName string) bool {
 	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
 		matched, _, _ := parseFlagToken(arg, flagName)
 		if matched {
 			return true
 		}
 	}
 	return false
+}
+
+func parseExplicitBoolToken(token string) (bool, bool) {
+	switch token {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 // auditExceptionsGlobal runs --audit-exceptions as a subprocess with -json output,
@@ -398,7 +416,20 @@ func buildGlobalAuditArgs(args []string) []string {
 // matched, optional inline value (for --flag=value), and whether a value was
 // present inline.
 func parseFlagToken(arg, flagName string) (matched bool, value string, hasInlineValue bool) {
-	trimmed := strings.TrimLeft(arg, "-")
+	var trimmed string
+	switch {
+	case arg == "--" || flagName == "":
+		return false, "", false
+	case strings.HasPrefix(arg, "--"):
+		trimmed = arg[2:]
+	case strings.HasPrefix(arg, "-"):
+		trimmed = arg[1:]
+	default:
+		return false, "", false
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return false, "", false
+	}
 	if trimmed == flagName {
 		return true, "", false
 	}
@@ -412,10 +443,14 @@ func parseFlagToken(arg, flagName string) (matched bool, value string, hasInline
 // removeFlagWithOptionalValue strips flagName from args. For value-style flags
 // (consumeOptionalBoolValue=false), a following non-flag token is also removed.
 // For bool-style flags (consumeOptionalBoolValue=true), a following token is
-// removed only when it parses as a bool.
+// removed only when it parses as a bool. Stops scanning at "--".
 func removeFlagWithOptionalValue(args []string, flagName string, consumeOptionalBoolValue bool) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
 		matched, _, hasInlineValue := parseFlagToken(args[i], flagName)
 		if !matched {
 			out = append(out, args[i])
@@ -424,29 +459,34 @@ func removeFlagWithOptionalValue(args []string, flagName string, consumeOptional
 		if hasInlineValue || i+1 >= len(args) {
 			continue
 		}
-		next := args[i+1]
-		if consumeOptionalBoolValue {
-			if _, err := strconv.ParseBool(next); err == nil {
-				i++
+		if nextIdx := i + 1; nextIdx < len(args) {
+			next := args[nextIdx]
+			if consumeOptionalBoolValue {
+				if _, ok := parseExplicitBoolToken(next); ok {
+					i = nextIdx
+				}
+				continue
 			}
-			continue
-		}
-		if !strings.HasPrefix(next, "-") {
-			i++
+			if !strings.HasPrefix(next, "-") {
+				i = nextIdx
+			}
 		}
 	}
 	return out
 }
 
 // filterAndEnsureFlags is a shared helper for building subprocess arg lists.
-// It removes args where skipFn(trimmedArg) returns true and ensures each flag
-// in requiredFlags is present (prepended if missing). The trimmed form strips
-// leading dashes for comparison.
+// It removes args where skipFn(trimmedArg) returns true (before "--") and
+// ensures each flag in requiredFlags is present before "--" (prepended if missing).
 func filterAndEnsureFlags(args []string, skipFn func(trimmed string) bool, requiredFlags []string) []string {
 	present := make(map[string]bool, len(requiredFlags))
 	var result []string
 
-	for _, arg := range args {
+	for i, arg := range args {
+		if arg == "--" {
+			result = append(result, args[i:]...)
+			break
+		}
 		trimmed := strings.TrimLeft(arg, "-")
 		if skipFn(trimmed) {
 			continue

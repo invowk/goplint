@@ -13,8 +13,8 @@ repos:
         verbose: true
 
       - id: goplint-behavior
-        name: conservatively routed goplint soundness gate (capped at the consumer tier locally)
-        entry: "bash -c 'make check-goplint-soundness-routed 2>&1'"
+        name: goplint self-scan dogfood audit
+        entry: "bash -c 'make check-goplint-dogfood 2>&1'"
         language: system
         pass_filenames: false
         files: '^(goplint/|internal/|cmd/|spec/|testdata/|bench/|scripts/|docs/goplint/|main\.go$|AGENTS\.md$|CLAUDE\.md$|README\.md$|Makefile$|baseline\.toml$|exceptions\.toml$|\.golangci\.toml$|\.pre-commit-config\.yaml$|\.github/workflows/.*\.yml$)'

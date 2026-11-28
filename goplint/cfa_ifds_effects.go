@@ -162,6 +162,7 @@ func postValidationTargetEffectWithSummaryStack(
 	target castTarget,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
 	if nodeHasAmbiguousTargetRelevantCallWithSummaryStack(
 		pass,
@@ -169,6 +170,7 @@ func postValidationTargetEffectWithSummaryStack(
 		target,
 		summaryStack,
 		calleeSummaryCache,
+		ssaResults...,
 	) {
 		return ideEdgeFuncIdentity, pathOutcomeReasonAmbiguousIdentity
 	}
@@ -177,6 +179,9 @@ func postValidationTargetEffectWithSummaryStack(
 	// validated identity. Pointer-like arguments (including an explicitly
 	// addressed value) continue through the summary path below.
 	if call, ok := node.(*ast.CallExpr); ok {
+		if isKnownReadOnlyStdlibCall(pass, call) {
+			return ideEdgeFuncIdentity, pathOutcomeReasonNone
+		}
 		matched := callTargetSlotsMatchingCastTarget(pass, call, target)
 		if len(matched) > 0 && !slices.ContainsFunc(matched, func(candidate calleeCallTarget) bool {
 			return protocolCallTargetMayAffectIdentity(pass, candidate.expr)
@@ -190,6 +195,7 @@ func postValidationTargetEffectWithSummaryStack(
 		castTargetMatcher(pass, target),
 		summaryStack,
 		calleeSummaryCache,
+		ssaResults...,
 	)
 }
 
@@ -198,11 +204,8 @@ func postValidationNonCallTargetEffect(
 	node ast.Node,
 	target castTarget,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
-	if nodeHasTargetRelevantUnsafeConversion(pass, node, target) {
-		return ideEdgeFuncIdentity, pathOutcomeReasonUnsafe
-	}
-	if protocolNodeCapturesTarget(pass, node, target) {
-		return ideEdgeFuncIdentity, pathOutcomeReasonEscapedHeapMutation
+	if tag, reason := postValidationConstructorNonCallEffect(pass, node, target); tag != ideEdgeFuncIdentity || reason != pathOutcomeReasonNone {
+		return tag, reason
 	}
 	if !protocolNodeTransportsTargetIdentity(pass, node, target) {
 		return ideEdgeFuncIdentity, pathOutcomeReasonNone
@@ -223,6 +226,32 @@ func postValidationNonCallTargetEffect(
 	if escapeOutcome == pathOutcomeUnsafe &&
 		(protocolTargetMayShareMutableIdentity(pass, target) || protocolNodeTakesTargetAddress(pass, node, target)) {
 		return ideEdgeFuncIdentity, pathOutcomeReasonEscapedHeapMutation
+	}
+	return ideEdgeFuncIdentity, pathOutcomeReasonNone
+}
+
+func postValidationConstructorNonCallEffect(
+	pass *analysis.Pass,
+	node ast.Node,
+	target castTarget,
+) (ideEdgeFuncTag, pathOutcomeReason) {
+	if nodeHasTargetRelevantUnsafeConversion(pass, node, target) {
+		return ideEdgeFuncIdentity, pathOutcomeReasonUnsafe
+	}
+	if protocolNodeCapturesTarget(pass, node, target) {
+		return ideEdgeFuncIdentity, pathOutcomeReasonEscapedHeapMutation
+	}
+	switch typed := node.(type) {
+	case *ast.AssignStmt:
+		for _, lhs := range typed.Lhs {
+			if writesThroughTarget(pass, lhs, target) {
+				return ideEdgeFuncInvalidate, pathOutcomeReasonNone
+			}
+		}
+	case *ast.IncDecStmt:
+		if target.matchesExpr(pass, typed.X) || writesThroughTarget(pass, typed.X, target) {
+			return ideEdgeFuncInvalidate, pathOutcomeReasonNone
+		}
 	}
 	return ideEdgeFuncIdentity, pathOutcomeReasonNone
 }
@@ -327,7 +356,7 @@ func protocolExpressionContainsTarget(pass *analysis.Pass, expression ast.Expr, 
 		candidate, ok := node.(ast.Expr)
 		if ok && ((targetKey != "" && targetKeyForExpr(pass, candidate) == targetKey) ||
 			target.matchesExpr(pass, candidate) ||
-			target.aliasResolution(pass, candidate) == protocolAliasMust) {
+			target.aliasResolution(pass, candidate) != protocolAliasUnknown) {
 			found = true
 			return false
 		}
@@ -514,6 +543,7 @@ func nodeHasAmbiguousTargetRelevantCallWithSummaryStack(
 	target castTarget,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) bool {
 	if pass == nil || node == nil {
 		return false
@@ -532,7 +562,7 @@ func nodeHasAmbiguousTargetRelevantCallWithSummaryStack(
 			pass,
 			call,
 			slot.slot,
-			stackScopeFromMap(summaryStack),
+			stackScopeFromMap(summaryStack, ssaResults...),
 			calleeSummaryCache,
 		)
 		if summaryOK {
@@ -554,6 +584,7 @@ func postValidationReceiverEffectWithSummaryStack(
 	matcher validateReceiverMatcher,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
 	if nodeHasConcurrentReceiverCall(pass, node, matcher) {
 		return ideEdgeFuncIdentity, pathOutcomeReasonConcurrentMutation
@@ -569,7 +600,7 @@ func postValidationReceiverEffectWithSummaryStack(
 		pass,
 		call,
 		matcher,
-		stackScopeFromMap(summaryStack),
+		stackScopeFromMap(summaryStack, ssaResults...),
 		calleeSummaryCache,
 	)
 	if !ok {
@@ -650,4 +681,60 @@ func nodeHasUnresolvedCall(pass *analysis.Pass, node ast.Node) bool {
 	}
 	fact := &ProtocolSummaryFact{}
 	return !pass.ImportObjectFact(function, fact) || validateProtocolSummaryFact(fact, function) != 0
+}
+
+func isKnownReadOnlyStdlibCall(pass *analysis.Pass, call *ast.CallExpr) bool {
+	if pass == nil || pass.TypesInfo == nil || call == nil {
+		return false
+	}
+	fn, ok := protocolCalledFunction(pass.TypesInfo, call.Fun)
+	if !ok || fn.Pkg() == nil || fn.Signature().Recv() != nil {
+		return false
+	}
+	name := fn.Name()
+	switch fn.Pkg().Path() {
+	case "fmt":
+		switch name {
+		case "Sprint", "Sprintf", "Sprintln", "Errorf", "Print", "Printf", "Println", "FormatString":
+			return true
+		}
+	case "log":
+		switch name {
+		case "Print", "Printf", "Println", "Default":
+			return true
+		}
+	case "strings":
+		if isContainmentPredicateFunc(name) {
+			return true
+		}
+		switch name {
+		case "Trim", "TrimSpace", "TrimLeft", "TrimRight", "TrimPrefix", "TrimSuffix",
+			"ToLower", "ToUpper", "Split", "SplitN", "Fields", "Join",
+			"Replace", "ReplaceAll", "Repeat", "Clone", "Cut", "CutPrefix", "CutSuffix",
+			"Compare", "Count", "Index", "IndexByte", "LastIndex", "LastIndexByte":
+			return true
+		}
+	case "bytes":
+		if isContainmentPredicateFunc(name) {
+			return true
+		}
+		switch name {
+		case "Equal", "Compare", "Count", "Index", "IndexByte", "LastIndex":
+			return true
+		}
+	case "slices":
+		return isSlicesComparisonFunc(name)
+	case "strconv":
+		switch name {
+		case "Atoi", "Itoa", "FormatBool", "FormatInt", "FormatUint", "FormatFloat",
+			"ParseBool", "ParseInt", "ParseUint", "ParseFloat", "Quote", "Unquote", "CanBackquote":
+			return true
+		}
+	case "errors":
+		switch name {
+		case "Unwrap", "Is", "Join", "New":
+			return true
+		}
+	}
+	return false
 }

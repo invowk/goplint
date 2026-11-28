@@ -52,6 +52,8 @@ type runCollectors struct {
 	constructorDetails map[string]*constructorFuncInfo
 	// optionTypeName -> targetStructName
 	optionTypes map[string]string
+	// candidate WithXxx declarations resolved after optionTypes are collected
+	withFuncDecls []*ast.FuncDecl
 	// targetStructName -> [withFuncInfo, ...]
 	withFunctions map[string][]withFuncInfo
 	// <pkg-path>.<TypeName> -> true
@@ -112,12 +114,17 @@ func runWithState(pass *analysis.Pass, state *flagState) (any, error) {
 	// Package filter: if include_packages is configured and this package
 	// doesn't match, run only fact-exporting traversal (for cross-package
 	// resolution) and skip all diagnostic emission.
+	shouldAnalyze := cfg.ShouldAnalyzePackage(pass.Pkg.Path())
 	var protocolSSA *ssaResult
 	if needsProtocolSummaryFacts(rc) {
-		protocolSSA = state.ssaBuilder(pass)
-		exportProtocolSummaryFacts(pass, protocolSSA)
+		if packageNeedsProtocolSummaryExport(pass) {
+			protocolSSA = state.ssaBuilder(pass)
+			exportProtocolSummaryFacts(pass, protocolSSA)
+		} else if shouldAnalyze && packageReferencesAnyValidatableType(pass) {
+			protocolSSA = state.ssaBuilder(pass)
+		}
 	}
-	if !cfg.ShouldAnalyzePackage(pass.Pkg.Path()) {
+	if !shouldAnalyze {
 		runFactExportOnly(pass)
 		return nil, nil
 	}
@@ -129,7 +136,7 @@ func runWithState(pass *analysis.Pass, state *flagState) (any, error) {
 	needs := deriveRunNeeds(rc)
 	collectors := newRunCollectors(rc, needs)
 	ssaRes := protocolSSA
-	if rc.checkCastValidation && ssaRes == nil {
+	if rc.checkCastValidation && ssaRes == nil && packageReferencesAnyValidatableType(pass) {
 		// Canonical validation effects and alias identities share one SSA view
 		// for every function and closure in the package.
 		ssaRes = state.ssaBuilder(pass)
@@ -262,16 +269,23 @@ func runFactExportOnly(pass *analysis.Pass) {
 		return
 	}
 
-	nodeFilter := []ast.Node{(*ast.GenDecl)(nil)}
+	nodeFilter := []ast.Node{
+		(*ast.GenDecl)(nil),
+		(*ast.FuncDecl)(nil),
+	}
 
 	insp.Preorder(nodeFilter, func(n ast.Node) {
-		if n, ok := n.(*ast.GenDecl); ok {
+		switch d := n.(type) {
+		case *ast.GenDecl:
 			// Export NonZeroFact for types with //goplint:nonzero directive.
-			exportNonZeroFacts(pass, n)
+			exportNonZeroFacts(pass, d)
 			// Export CueFedPathFact for types with //goplint:cue-fed-path directive.
-			exportCueFedPathFacts(pass, n)
+			exportCueFedPathFacts(pass, d)
 			// Export PathDomainFact for types with //goplint:path-domain directives.
-			exportPathDomainFacts(pass, n)
+			exportPathDomainFacts(pass, d)
+		case *ast.FuncDecl:
+			// Export NonZeroFact for Validate() methods carrying //goplint:nonzero.
+			exportNonZeroFactForValidateMethod(pass, d)
 		}
 	})
 }
@@ -300,7 +314,8 @@ func runTraversal(
 		}
 
 		filePath := pass.Fset.Position(n.Pos()).Filename
-		productionNode := !isTestFile(pass, n.Pos()) && !cfg.isExcludedPath(filePath)
+		excludedPath := cfg.isExcludedPath(filePath)
+		productionNode := !isTestFile(pass, n.Pos()) && !excludedPath
 		context := &semanticTraversalContext{
 			pass:               pass,
 			node:               n,
@@ -310,6 +325,7 @@ func runTraversal(
 			ssaRes:             ssaRes,
 			calleeSummaryCache: calleeSummaryCache,
 			productionNode:     productionNode,
+			excludedPath:       excludedPath,
 		}
 		if !productionNode {
 			traverseErr = runSemanticTraversalRoutes(context)
@@ -361,9 +377,10 @@ func runTraversal(
 				trackConstructorDetails(pass, n, collectors.constructorDetails)
 			}
 
-			// Structural: track WithXxx option functions.
+			// Structural: defer WithXxx resolution until all option types in the
+			// package have been collected, eliminating declaration-order sensitivity.
 			if needs.needWithFuncs {
-				trackWithFunctions(pass, n, collectors.optionTypes, collectors.withFunctions)
+				collectors.withFuncDecls = append(collectors.withFuncDecls, n)
 			}
 
 		}
@@ -382,6 +399,9 @@ func runPostTraversalChecks(
 	ssaRes *ssaResult,
 	calleeSummaryCache *sync.Map,
 ) error {
+	for _, fn := range collectors.withFuncDecls {
+		trackWithFunctions(pass, fn, collectors.optionTypes, collectors.withFunctions)
+	}
 	return runSemanticPostTraversalRoutes(&semanticPostTraversalContext{
 		pass:               pass,
 		state:              state,

@@ -3,6 +3,7 @@
 package goplint
 
 import (
+	"fmt"
 	"go/ast"
 	"go/importer"
 	"go/parser"
@@ -15,11 +16,18 @@ import (
 
 func buildTypedPassFromSource(t testing.TB, src string) (*analysis.Pass, *ast.File) {
 	t.Helper()
+	pass, file, err := buildTypedPassFromSourceErr(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pass, file
+}
 
+func buildTypedPassFromSourceErr(src string) (*analysis.Pass, *ast.File, error) {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "test.go", src, parser.ParseComments)
 	if err != nil {
-		t.Fatalf("parse error: %v", err)
+		return nil, nil, fmt.Errorf("parse error: %w", err)
 	}
 
 	info := &types.Info{
@@ -33,7 +41,7 @@ func buildTypedPassFromSource(t testing.TB, src string) (*analysis.Pass, *ast.Fi
 	cfg := &types.Config{Importer: importer.Default()}
 	pkg, err := cfg.Check("testpkg", fset, []*ast.File{file}, info)
 	if err != nil {
-		t.Fatalf("type-check error: %v", err)
+		return nil, nil, fmt.Errorf("type-check error: %w", err)
 	}
 
 	pass := &analysis.Pass{
@@ -42,7 +50,7 @@ func buildTypedPassFromSource(t testing.TB, src string) (*analysis.Pass, *ast.Fi
 		Pkg:       pkg,
 		TypesInfo: info,
 	}
-	return pass, file
+	return pass, file, nil
 }
 
 func findFuncDecl(t testing.TB, file *ast.File, name string) *ast.FuncDecl {

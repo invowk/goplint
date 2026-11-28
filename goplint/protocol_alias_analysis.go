@@ -33,7 +33,6 @@ type (
 	protocolAliasAnalysis struct {
 		interner *protocolIdentityInterner
 		before   map[ssa.Instruction]protocolAliasSnapshot
-		after    map[ssa.Instruction]protocolAliasSnapshot
 	}
 )
 
@@ -41,7 +40,6 @@ func analyzeProtocolAliases(fn *ssa.Function, interner *protocolIdentityInterner
 	analysis := &protocolAliasAnalysis{
 		interner: interner,
 		before:   make(map[ssa.Instruction]protocolAliasSnapshot),
-		after:    make(map[ssa.Instruction]protocolAliasSnapshot),
 	}
 	if fn == nil || interner == nil || len(fn.Blocks) == 0 {
 		return analysis
@@ -72,7 +70,6 @@ func analyzeProtocolAliases(fn *ssa.Function, interner *protocolIdentityInterner
 		for _, instruction := range block.Instrs {
 			analysis.before[instruction] = state.clone()
 			state = transferProtocolAliasInstruction(state, instruction, block, out, reached, interner)
-			analysis.after[instruction] = state.clone()
 		}
 		if previous, exists := out[block]; exists && previous.equal(state) {
 			continue
@@ -202,6 +199,7 @@ func transferProtocolAliasInstruction(
 ) protocolAliasSnapshot {
 	if store, ok := instruction.(*ssa.Store); ok {
 		state.store(interner.internValue(store.Addr), interner.internValue(store.Val))
+		state.copyStructFieldCellsOnStore(store, interner)
 		if protocolAliasStoreEscapes(store) {
 			state.escapeProtocolValue(store.Val, interner)
 		}
@@ -220,6 +218,10 @@ func transferProtocolAliasInstruction(
 		state.escapeCallArguments(goCall.Common(), interner)
 		return state
 	}
+	if deferCall, ok := instruction.(*ssa.Defer); ok {
+		state.invalidateIndirectPointerCallArgs(deferCall.Common(), interner)
+		return state
+	}
 	if returned, ok := instruction.(*ssa.Return); ok {
 		for _, result := range returned.Results {
 			state.escapeProtocolValue(result, interner)
@@ -229,6 +231,9 @@ func transferProtocolAliasInstruction(
 	value, ok := instruction.(ssa.Value)
 	if !ok {
 		return state
+	}
+	if callInstr, ok := instruction.(ssa.CallInstruction); ok {
+		state.invalidateIndirectPointerCallArgs(callInstr.Common(), interner)
 	}
 	identity := interner.internValue(value)
 	if closure, ok := value.(*ssa.MakeClosure); ok && protocolClosureEscapes(closure) {
@@ -266,6 +271,18 @@ func transferProtocolAliasInstruction(
 	if load, ok := value.(*ssa.UnOp); ok && load.Op == token.MUL {
 		state.load(identity, interner.internValue(load.X))
 		return state
+	}
+	if fieldVal, ok := value.(*ssa.Field); ok {
+		if load, ok := fieldVal.X.(*ssa.UnOp); ok && load.Op == token.MUL {
+			state.loadStructField(
+				identity,
+				interner.internValue(load.X),
+				fieldVal.Field,
+				protocolStaticFieldName(load.X.Type(), fieldVal.Field),
+				interner,
+			)
+			return state
+		}
 	}
 	if source, ok := interner.copySource(identity); ok {
 		state.copyBinding(identity, source)
@@ -364,15 +381,67 @@ func (s *protocolAliasSnapshot) escapeCallArguments(call *ssa.CallCommon, intern
 		}
 	}
 	for _, argument := range call.Args {
-		s.escapeProtocolValue(argument, interner)
+		s.escapeProtocolValue(unwrapSSACopySource(argument), interner)
 	}
 }
 
 func (s *protocolAliasSnapshot) escapeProtocolValue(value ssa.Value, interner *protocolIdentityInterner) {
+	value = unwrapSSACopySource(value)
 	if !protocolValueMayCarryMutableIdentity(value) || interner == nil {
 		return
 	}
 	s.escape(interner.internValue(value))
+}
+
+func (s *protocolAliasSnapshot) invalidateIndirectPointerCallArgs(call *ssa.CallCommon, interner *protocolIdentityInterner) {
+	if call == nil || interner == nil {
+		return
+	}
+	if _, isValidate := protocolValidateReceiver(call); isValidate {
+		return
+	}
+	if _, isBuiltin := call.Value.(*ssa.Builtin); isBuiltin {
+		return
+	}
+	for _, arg := range call.Args {
+		unwrapped := unwrapSSACopySource(arg)
+		elemType, ok := ssaArgPointerElemType(unwrapped)
+		if !ok {
+			continue
+		}
+		structType, isStruct := types.Unalias(elemType).Underlying().(*types.Struct)
+		for _, cell := range s.possibleObjects(interner.internValue(unwrapped)) {
+			s.markMemoryAmbiguous(cell)
+			if isStruct {
+				for fieldIdx := range structType.NumFields() {
+					fieldCell := interner.internFieldAddress(cell, fieldIdx, structType.Field(fieldIdx).Name(), 0)
+					s.markMemoryAmbiguous(fieldCell)
+				}
+			}
+		}
+	}
+}
+
+func unwrapSSACopySource(value ssa.Value) ssa.Value {
+	for value != nil {
+		src := protocolCopySource(value)
+		if src == nil {
+			return value
+		}
+		value = src
+	}
+	return value
+}
+
+func ssaArgPointerElemType(arg ssa.Value) (types.Type, bool) {
+	if arg == nil || arg.Type() == nil {
+		return nil, false
+	}
+	ptr, ok := types.Unalias(arg.Type()).Underlying().(*types.Pointer)
+	if !ok || ptr.Elem() == nil {
+		return nil, false
+	}
+	return ptr.Elem(), true
 }
 
 func protocolValueMayCarryMutableIdentity(value ssa.Value) bool {
@@ -509,6 +578,109 @@ func (s *protocolAliasSnapshot) load(identity, address protocolIdentity) {
 		return
 	}
 	s.markAmbiguous(identity)
+}
+
+func (s *protocolAliasSnapshot) loadStructField(
+	identity protocolIdentity,
+	baseAddr protocolIdentity,
+	fieldIndex int,
+	fieldName string,
+	interner *protocolIdentityInterner,
+) {
+	if interner == nil {
+		s.markAmbiguous(identity)
+		return
+	}
+	bases := s.possibleObjects(baseAddr)
+	if len(bases) == 0 {
+		s.markAmbiguous(identity)
+		return
+	}
+	if _, baseRes := s.resolve(baseAddr); baseRes == protocolAliasMust && len(bases) == 1 {
+		cell := interner.internFieldAddress(bases[0], fieldIndex, fieldName, 0)
+		if _, ambig := s.memoryAmbiguous[cell]; !ambig {
+			if obj, ok := s.memoryMust[cell]; ok {
+				s.bind(identity, obj)
+				return
+			}
+		} else {
+			var possible []protocolIdentity
+			for obj := range s.memoryPossible[cell] {
+				possible = append(possible, obj)
+			}
+			slices.Sort(possible)
+			s.markAmbiguous(identity, possible...)
+			return
+		}
+	}
+	possible := make([]protocolIdentity, 0, len(bases))
+	for _, base := range bases {
+		cell := interner.internFieldAddress(base, fieldIndex, fieldName, 0)
+		if obj, ok := s.memoryMust[cell]; ok {
+			possible = append(possible, obj)
+		}
+		for obj := range s.memoryPossible[cell] {
+			possible = append(possible, obj)
+		}
+	}
+	s.markAmbiguous(identity, possible...)
+}
+
+func (s *protocolAliasSnapshot) copyStructFieldCellsOnStore(store *ssa.Store, interner *protocolIdentityInterner) {
+	if store == nil || store.Addr == nil || store.Val == nil || interner == nil {
+		return
+	}
+	load, ok := store.Val.(*ssa.UnOp)
+	if !ok || load.Op != token.MUL || load.X == nil || load.Type() == nil {
+		return
+	}
+	structType, ok := types.Unalias(load.Type()).Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	dstBases := s.possibleObjects(interner.internValue(store.Addr))
+	srcBases := s.possibleObjects(interner.internValue(load.X))
+	if len(dstBases) == 0 || len(srcBases) == 0 {
+		return
+	}
+	_, dstRes := s.resolve(interner.internValue(store.Addr))
+	_, srcRes := s.resolve(interner.internValue(load.X))
+	for fieldIdx := range structType.NumFields() {
+		fieldName := structType.Field(fieldIdx).Name()
+		var values []protocolIdentity
+		allMust := dstRes == protocolAliasMust && len(dstBases) == 1 && srcRes == protocolAliasMust && len(srcBases) == 1
+		var mustObj protocolIdentity
+		hasAny := false
+		for _, srcBase := range srcBases {
+			srcCell := interner.internFieldAddress(srcBase, fieldIdx, fieldName, 0)
+			if _, ambig := s.memoryAmbiguous[srcCell]; ambig {
+				allMust = false
+			}
+			if obj, ok := s.memoryMust[srcCell]; ok {
+				hasAny = true
+				values = append(values, obj)
+				mustObj = obj
+			}
+			for obj := range s.memoryPossible[srcCell] {
+				hasAny = true
+				allMust = false
+				values = append(values, obj)
+			}
+		}
+		if !hasAny {
+			continue
+		}
+		for _, dstCellBase := range dstBases {
+			dstCell := interner.internFieldAddress(dstCellBase, fieldIdx, fieldName, 0)
+			if allMust && mustObj != 0 {
+				s.memoryMust[dstCell] = mustObj
+				delete(s.memoryAmbiguous, dstCell)
+				delete(s.memoryPossible, dstCell)
+				continue
+			}
+			s.markMemoryAmbiguous(dstCell, values...)
+		}
+	}
 }
 
 func (s protocolAliasSnapshot) resolveMemory(address protocolIdentity) (protocolIdentity, protocolAliasResolution) {

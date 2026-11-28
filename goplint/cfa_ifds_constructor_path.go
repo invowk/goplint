@@ -6,6 +6,8 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+
+	"golang.org/x/tools/go/analysis"
 )
 
 func (s interprocSolver) evaluateConstructorPathIFDS(input interprocConstructorPathInput) interprocPathResult {
@@ -41,10 +43,11 @@ func (s interprocSolver) evaluateConstructorPathIFDS(input interprocConstructorP
 		parentMap,
 		func(*ast.FuncLit, int) {},
 	)
+	syncClosureCalls := collectSynchronousClosureVarCalls(closureCalls)
 	methodCalls := collectMethodValueValidateCallSet(methodValueCalls)
 	methodCalls = mergeMethodValueValidateCallSets(
 		methodCalls,
-		collectSynchronousClosureValidationCalls(collectSynchronousClosureVarCalls(closureCalls)),
+		collectSynchronousClosureValidationCalls(syncClosureCalls),
 	)
 	methodCalls = mergeMethodValueValidateCallSets(
 		methodCalls,
@@ -122,6 +125,18 @@ func (s interprocSolver) evaluateConstructorPathIFDS(input interprocConstructorP
 						return tag, reason
 					}
 				}
+				if state.validationProven() && nodeID.Kind == interprocNodeKindCFG {
+					return postValidationConstructorNonCallEffect(s.pass, node, target)
+				}
+				if state.validationProven() && nodeID.Kind == interprocNodeKindCall {
+					if call, ok := node.(*ast.CallExpr); ok {
+						if lit := syncClosureCalls[call]; lit != nil && lit.Body != nil {
+							if tag, reason := postValidationConstructorClosureBodyEffect(s.pass, lit.Body, target); tag != ideEdgeFuncIdentity || reason != pathOutcomeReasonNone {
+								return tag, reason
+							}
+						}
+					}
+				}
 				if state.validationProven() {
 					if nodeID.Kind == interprocNodeKindReturn {
 						return ideEdgeFuncIdentity, pathOutcomeReasonNone
@@ -132,6 +147,7 @@ func (s interprocSolver) evaluateConstructorPathIFDS(input interprocConstructorP
 						target,
 						input.SummaryStack,
 						s.calleeSummaryCache,
+						s.ssa,
 					)
 				}
 				if !state.validationRequired() || state.Result == protocolErrorResultNonNil {
@@ -184,9 +200,14 @@ func (s interprocSolver) evaluateConstructorPathIFDS(input interprocConstructorP
 				}
 				return !state.validationProven()
 			},
-			func(nodeID interprocNodeID, node ast.Node, _ protocolAbstractState) bool {
+			func(nodeID interprocNodeID, node ast.Node, state protocolAbstractState) bool {
 				if nodeID.FuncKey != start.FuncKey {
 					return false
+				}
+				if state.validationProven() {
+					if call, ok := node.(*ast.CallExpr); ok && isKnownReadOnlyStdlibCall(s.pass, call) {
+						return false
+					}
 				}
 				if validationProgram.nodeHasTargetInvocation(s.pass, node, target) {
 					return false
@@ -331,4 +352,32 @@ func (s interprocSolver) evaluateConstructorPathIFDS(input interprocConstructorP
 		return *safeResult
 	}
 	return result
+}
+
+func postValidationConstructorClosureBodyEffect(
+	pass *analysis.Pass,
+	body *ast.BlockStmt,
+	target castTarget,
+) (ideEdgeFuncTag, pathOutcomeReason) {
+	if pass == nil || body == nil {
+		return ideEdgeFuncIdentity, pathOutcomeReasonNone
+	}
+	effectTag := ideEdgeFuncIdentity
+	effectReason := pathOutcomeReasonNone
+	ast.Inspect(body, func(n ast.Node) bool {
+		if effectTag != ideEdgeFuncIdentity || effectReason != pathOutcomeReasonNone {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		tag, reason := postValidationConstructorNonCallEffect(pass, n, target)
+		if tag != ideEdgeFuncIdentity || reason != pathOutcomeReasonNone {
+			effectTag = tag
+			effectReason = reason
+			return false
+		}
+		return true
+	})
+	return effectTag, effectReason
 }

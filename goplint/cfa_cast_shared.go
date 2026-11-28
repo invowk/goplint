@@ -59,6 +59,7 @@ func refineAssignedCastPathResult(
 	)
 	pathResult = refiner.Refine(cfgRefinementRequest{
 		Pass:          pass,
+		SSAResult:     solver.ssa,
 		Position:      ac.pos.Pos(),
 		CFG:           cfg,
 		Result:        pathResult,
@@ -219,6 +220,7 @@ func refineUBVResult(
 	category, findingID := ubvRefinementIdentity(pass, scope, ac, input, result)
 	result = refiner.Refine(cfgRefinementRequest{
 		Pass:          pass,
+		SSAResult:     solver.ssa,
 		Position:      ac.pos.Pos(),
 		CFG:           cfg,
 		Result:        result,

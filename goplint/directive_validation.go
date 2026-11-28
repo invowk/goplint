@@ -125,14 +125,37 @@ func validCUEDefinitionPath(value string) bool {
 	if len(value) < 2 || value[0] != '#' {
 		return false
 	}
-	for idx, r := range value[1:] {
+	segments := strings.Split(value, ".")
+	for idx, seg := range segments {
+		if seg == "" {
+			return false
+		}
 		if idx == 0 {
-			if r != '_' && !unicode.IsLetter(r) {
+			if !validCUEPathIdentifier(seg[1:]) {
 				return false
 			}
 			continue
 		}
-		if r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+		trimmed := strings.TrimSuffix(seg, "?")
+		if !validCUEPathIdentifier(trimmed) {
+			return false
+		}
+	}
+	return true
+}
+
+func validCUEPathIdentifier(ident string) bool {
+	if ident == "" {
+		return false
+	}
+	for idx, r := range ident {
+		if idx == 0 {
+			if r != '_' && r != '$' && !unicode.IsLetter(r) {
+				return false
+			}
+			continue
+		}
+		if r != '_' && r != '$' && !unicode.IsLetter(r) && !unicode.IsDigit(r) {
 			return false
 		}
 	}
@@ -185,9 +208,34 @@ func hasMethodDirective(pass *analysis.Pass, method *ast.FuncDecl, key string) b
 		if file == nil || method.Pos() < file.Pos() || method.End() > file.End() {
 			continue
 		}
+		if !fileContainsDirectivePrefix(file) {
+			return false
+		}
 		for _, site := range collectDirectiveSites(pass, file) {
 			if site.attachment == directiveAttachmentMethod && site.anchor == method {
 				return hasDirectiveKeyFromGroups(site.groups, key)
+			}
+		}
+	}
+	return false
+}
+
+func fileContainsDirectivePrefix(file *ast.File) bool {
+	if file == nil {
+		return false
+	}
+	for _, group := range file.Comments {
+		if group == nil {
+			continue
+		}
+		for _, comment := range group.List {
+			if comment == nil {
+				continue
+			}
+			if strings.Contains(comment.Text, "goplint:") ||
+				strings.Contains(comment.Text, "plint:") ||
+				strings.Contains(comment.Text, "nolint:") {
+				return true
 			}
 		}
 	}
@@ -316,7 +364,7 @@ func parseDirectiveComment(comment *ast.Comment) ([]directiveOccurrence, []direc
 		return occurrences, nil, len(occurrences) > 0
 	}
 
-	valueText, matched := directivePayload(content)
+	valueText, matched := directivePayloadForComment(comment.Text, content)
 	if !matched {
 		return nil, nil, false
 	}
@@ -410,11 +458,30 @@ func directivePayload(content string) (string, bool) {
 	return "", false
 }
 
-func trimDirectiveReason(value string) string {
-	if value, _, found := strings.Cut(value, " --"); found {
-		return value
+func directivePayloadForComment(rawText, content string) (string, bool) {
+	payload, ok := directivePayload(content)
+	if !ok {
+		return "", false
 	}
-	return value
+	trimmed := strings.TrimSpace(rawText)
+	if afterSlashes, isLineComment := strings.CutPrefix(trimmed, "//"); isLineComment {
+		hasLeadingSpace := len(afterSlashes) > 0 && unicode.IsSpace(rune(afterSlashes[0]))
+		hasSpaceAfterColon := len(payload) > 0 && unicode.IsSpace(rune(payload[0]))
+		if hasLeadingSpace && hasSpaceAfterColon {
+			return "", false
+		}
+	}
+	return payload, true
+}
+
+func trimDirectiveReason(value string) string {
+	cutIdx := len(value)
+	for _, sep := range []string{" --", " //"} {
+		if idx := strings.Index(value, sep); idx >= 0 && idx < cutIdx {
+			cutIdx = idx
+		}
+	}
+	return value[:cutIdx]
 }
 
 func normalizeDirectiveProblems(problems []directiveProblem) []directiveProblem {
@@ -901,11 +968,11 @@ func nearestDirectiveStatement(
 		}
 		return true
 	})
-	if following != nil {
-		return following
-	}
 	if preceding != nil {
 		return preceding
+	}
+	if following != nil {
+		return following
 	}
 	return containing
 }

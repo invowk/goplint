@@ -22,6 +22,7 @@ type semanticTraversalContext struct {
 	ssaRes             *ssaResult
 	calleeSummaryCache *sync.Map
 	productionNode     bool
+	excludedPath       bool
 }
 
 type semanticPostTraversalContext struct {
@@ -36,6 +37,9 @@ type semanticPostTraversalContext struct {
 }
 
 func runSemanticTraversalRoutes(context *semanticTraversalContext) error {
+	if context.excludedPath {
+		return nil
+	}
 	for _, owner := range semanticOwnerRegistry() {
 		if owner.Traversal == nil {
 			continue
@@ -154,7 +158,7 @@ func routeProtocolCFADiagnostics(context *semanticPostTraversalContext) error {
 			err = inspectClosureCastsCFA(
 				context.pass,
 				procedure.Literal,
-				protocolLiteralEnclosingQualifier(context.pass, procedure.Literal),
+				protocolLiteralEnclosingQualifier(context.pass, context.ssaRes, procedure.Literal),
 				procedure.Key,
 				context.cfg,
 				context.bl,
@@ -195,7 +199,7 @@ func protocolProcedureIsProduction(
 	return !isTestFile(pass, procedure.Body.Pos()) && (cfg == nil || !cfg.isExcludedPath(filename))
 }
 
-func protocolLiteralEnclosingQualifier(pass *analysis.Pass, literal *ast.FuncLit) string {
+func protocolLiteralEnclosingQualifier(pass *analysis.Pass, ssaRes *ssaResult, literal *ast.FuncLit) string {
 	if pass == nil || literal == nil {
 		return "<unknown>.init"
 	}
@@ -203,7 +207,7 @@ func protocolLiteralEnclosingQualifier(pass *analysis.Pass, literal *ast.FuncLit
 		if literal.Pos() < file.Pos() || literal.End() > file.End() {
 			continue
 		}
-		parents := buildParentMap(file)
+		parents := cachedParentMapForFile(ssaRes, file)
 		for current := parents[literal]; current != nil; current = parents[current] {
 			if declaration, ok := current.(*ast.FuncDecl); ok {
 				return qualFuncName(pass, declaration)
@@ -212,6 +216,26 @@ func protocolLiteralEnclosingQualifier(pass *analysis.Pass, literal *ast.FuncLit
 		break
 	}
 	return packageName(pass.Pkg) + ".init"
+}
+
+func cachedParentMapForFile(ssaRes *ssaResult, file *ast.File) map[ast.Node]ast.Node {
+	if ssaRes == nil || file == nil {
+		return buildParentMap(file)
+	}
+	ssaRes.parentMapMu.Lock()
+	if ssaRes.parentMapByFile == nil {
+		ssaRes.parentMapByFile = make(map[*ast.File]map[ast.Node]ast.Node)
+	}
+	if cached, ok := ssaRes.parentMapByFile[file]; ok {
+		ssaRes.parentMapMu.Unlock()
+		return cached
+	}
+	ssaRes.parentMapMu.Unlock()
+	built := buildParentMap(file)
+	ssaRes.parentMapMu.Lock()
+	ssaRes.parentMapByFile[file] = built
+	ssaRes.parentMapMu.Unlock()
+	return built
 }
 
 func routeValidateUsageDiagnostics(context *semanticTraversalContext) error {

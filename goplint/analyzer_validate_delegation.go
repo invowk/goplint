@@ -27,7 +27,8 @@ func inspectValidateDelegation(pass *analysis.Pass, cfg *ExceptionConfig, bl *Ba
 	// their validatable fields.
 	var targets []validateAllStruct
 	for _, file := range pass.Files {
-		if isTestFile(pass, file.Pos()) {
+		filePath := pass.Fset.Position(file.Pos()).Filename
+		if isTestFile(pass, file.Pos()) || cfg.isExcludedPath(filePath) {
 			continue
 		}
 		for _, decl := range file.Decls {
@@ -104,21 +105,19 @@ func findDelegatedFields(pass *analysis.Pass, typeName string) map[string]bool {
 				if !ok {
 					return true
 				}
-				if isConditionallyEvaluated(call, parentMap) &&
-					!isWithinIfInit(call, parentMap) &&
-					!isGuardedValidateCall(pass, call, parentMap) {
-					return true
-				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
+				sel, ok := stripParens(call.Fun).(*ast.SelectorExpr)
 				if !ok || sel.Sel.Name != "Validate" {
 					return true
 				}
-				innerSel, ok := sel.X.(*ast.SelectorExpr)
+				if !isAllowedDelegationEval(pass, call, sel.X, recvVarName, parentMap, false) {
+					return true
+				}
+				innerSel, ok := stripParens(sel.X).(*ast.SelectorExpr)
 				if !ok {
 					return true
 				}
 				if recvVarName != "" {
-					if ident, ok := innerSel.X.(*ast.Ident); ok && ident.Name == recvVarName {
+					if ident, ok := stripParens(innerSel.X).(*ast.Ident); ok && ident.Name == recvVarName {
 						called[innerSel.Sel.Name] = true
 					}
 				}
@@ -136,16 +135,14 @@ func findDelegatedFields(pass *analysis.Pass, typeName string) map[string]bool {
 				if !ok {
 					return true
 				}
-				if isConditionallyEvaluated(callExpr, parentMap) &&
-					!isWithinIfInit(callExpr, parentMap) &&
-					!isGuardedValidateCall(pass, callExpr, parentMap) {
-					return true
-				}
-				selExpr, ok := callExpr.Fun.(*ast.SelectorExpr)
+				selExpr, ok := stripParens(callExpr.Fun).(*ast.SelectorExpr)
 				if !ok || selExpr.Sel.Name != "Validate" {
 					return true
 				}
-				ident, ok := selExpr.X.(*ast.Ident)
+				if !isAllowedDelegationEval(pass, callExpr, selExpr.X, recvVarName, parentMap, false) {
+					return true
+				}
+				ident, ok := stripParens(selExpr.X).(*ast.Ident)
 				if !ok {
 					return true
 				}
@@ -161,85 +158,8 @@ func findDelegatedFields(pass *analysis.Pass, typeName string) map[string]bool {
 				return true
 			})
 
-			// Pass 3: Range loop delegation pattern:
-			//   for _, r := range receiver.Field { r.Validate() }
-			//   for i := range receiver.Field { receiver.Field[i].Validate() }
-			// Recognizes iteration over slice/array fields with
-			// validatable element types. Supports both value-variable
-			// and index-variable delegation patterns.
-			ast.Inspect(fn.Body, func(n ast.Node) bool { //nolint:dupl // distinct AST pattern
-				rangeStmt, ok := n.(*ast.RangeStmt)
-				if !ok {
-					return true
-				}
-				sel, ok := rangeStmt.X.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				if recvVarName == "" {
-					return true
-				}
-				ident, ok := sel.X.(*ast.Ident)
-				if !ok || ident.Name != recvVarName {
-					return true
-				}
-				fieldName := sel.Sel.Name
-
-				// Get the range value variable name.
-				valueVar := ""
-				if rangeStmt.Value != nil {
-					if vi, ok := rangeStmt.Value.(*ast.Ident); ok {
-						valueVar = vi.Name
-					}
-				}
-
-				// Get the range key (index) variable name.
-				keyVar := ""
-				if rangeStmt.Key != nil {
-					if ki, ok := rangeStmt.Key.(*ast.Ident); ok {
-						keyVar = ki.Name
-					}
-				}
-
-				// Check if the loop body calls valueVar.Validate()
-				// or receiver.Field[keyVar].Validate().
-				ast.Inspect(rangeStmt.Body, func(inner ast.Node) bool {
-					call, ok := inner.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					callSel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok || callSel.Sel.Name != "Validate" {
-						return true
-					}
-
-					// Pattern 1: valueVar.Validate()
-					if valueVar != "" {
-						if vi, ok := callSel.X.(*ast.Ident); ok && vi.Name == valueVar {
-							called[fieldName] = true
-							return true
-						}
-					}
-
-					// Pattern 2: receiver.Field[keyVar].Validate()
-					if keyVar != "" {
-						if indexExpr, ok := callSel.X.(*ast.IndexExpr); ok {
-							if innerSel, ok := indexExpr.X.(*ast.SelectorExpr); ok {
-								if innerIdent, ok := innerSel.X.(*ast.Ident); ok &&
-									innerIdent.Name == recvVarName &&
-									innerSel.Sel.Name == fieldName {
-									if ki, ok := indexExpr.Index.(*ast.Ident); ok && ki.Name == keyVar {
-										called[fieldName] = true
-									}
-								}
-							}
-						}
-					}
-
-					return true
-				})
-				return true
-			})
+			// Pass 3: Range and C-style index loop delegation patterns.
+			collectIndexedOrRangeLoopDelegations(pass, fn.Body, recvVarName, parentMap, called)
 			// Pass 4: Helper method delegation pattern:
 			//   func (c *Config) Validate() error { return c.validateFields() }
 			// When Validate() calls a method on the same receiver, walk that
@@ -251,6 +171,7 @@ func findDelegatedFields(pass *analysis.Pass, typeName string) map[string]bool {
 		}
 	}
 
+	markPromotedEmbeddedDelegations(pass, typeName, called)
 	return called
 }
 
@@ -391,44 +312,6 @@ func latestDelegationAliasFieldBefore(events []delegationAliasBindingEvent, atPo
 	return "", false
 }
 
-func isGuardedValidateCall(
-	pass *analysis.Pass,
-	call *ast.CallExpr,
-	parentMap map[ast.Node]ast.Node,
-) bool {
-	if pass == nil || call == nil || parentMap == nil {
-		return false
-	}
-	sel, ok := stripParens(call.Fun).(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != "Validate" {
-		return false
-	}
-	receiverKey := targetKeyForExpr(pass, sel.X)
-	if receiverKey == "" {
-		return false
-	}
-
-	child := ast.Node(call)
-	for {
-		parent := parentMap[child]
-		if parent == nil {
-			return false
-		}
-		if ifStmt, ok := parent.(*ast.IfStmt); ok {
-			bodyNonZero, elseNonZero, hasGuard := branchValueGuardForTarget(pass, ifStmt.Cond, receiverKey)
-			if hasGuard {
-				if bodyNonZero && isDescendantOrSelf(child, ifStmt.Body, parentMap) {
-					return true
-				}
-				if elseNonZero && ifStmt.Else != nil && isDescendantOrSelf(child, ifStmt.Else, parentMap) {
-					return true
-				}
-			}
-		}
-		child = parent
-	}
-}
-
 func branchValueGuardForTarget(pass *analysis.Pass, cond ast.Expr, receiverKey string) (bodyNonZero bool, elseNonZero bool, ok bool) {
 	bin, ok := stripParens(cond).(*ast.BinaryExpr)
 	if !ok || (bin.Op != token.NEQ && bin.Op != token.EQL) {
@@ -490,27 +373,6 @@ func isDescendantOrSelf(node ast.Node, ancestor ast.Node, parentMap map[ast.Node
 	return false
 }
 
-func isWithinIfInit(node ast.Node, parentMap map[ast.Node]ast.Node) bool {
-	if node == nil || parentMap == nil {
-		return false
-	}
-	child := node
-	for {
-		parent := parentMap[child]
-		if parent == nil {
-			return false
-		}
-		if ifStmt, ok := parent.(*ast.IfStmt); ok && ifStmt.Init != nil {
-			if isDescendantOrSelf(child, ifStmt.Init, parentMap) {
-				return true
-			}
-		}
-		child = parent
-	}
-}
-
-// maxHelperMethodDepth bounds recursion in multi-level helper method
-// delegation tracking to prevent pathological cases.
 const maxHelperMethodDepth = 5
 
 // findHelperMethodDelegations finds receiver.helperMethod() calls in the
@@ -570,83 +432,27 @@ func findHelperMethodDelegations(
 			continue
 		}
 
-		// Walk the helper for direct receiver.Field.Validate() patterns.
+		// Walk the helper for direct and loop-based field delegation patterns.
 		helperParentMap := buildParentMap(helperBody)
+		collectIndexedOrRangeLoopDelegations(pass, helperBody, helperRecvVar, helperParentMap, out)
 		ast.Inspect(helperBody, func(n ast.Node) bool {
-			rangeStmt, ok := n.(*ast.RangeStmt)
-			if ok {
-				sel, ok := rangeStmt.X.(*ast.SelectorExpr)
-				if !ok || helperRecvVar == "" {
-					return true
-				}
-				ident, ok := sel.X.(*ast.Ident)
-				if !ok || ident.Name != helperRecvVar {
-					return true
-				}
-
-				fieldName := sel.Sel.Name
-				valueVar := ""
-				if vi, ok := rangeStmt.Value.(*ast.Ident); ok {
-					valueVar = vi.Name
-				}
-				keyVar := ""
-				if ki, ok := rangeStmt.Key.(*ast.Ident); ok {
-					keyVar = ki.Name
-				}
-
-				ast.Inspect(rangeStmt.Body, func(inner ast.Node) bool {
-					call, ok := inner.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					sel, ok := call.Fun.(*ast.SelectorExpr)
-					if !ok || sel.Sel.Name != "Validate" {
-						return true
-					}
-
-					if valueVar != "" {
-						if vi, ok := sel.X.(*ast.Ident); ok && vi.Name == valueVar {
-							out[fieldName] = true
-							return true
-						}
-					}
-					if keyVar != "" {
-						if indexExpr, ok := sel.X.(*ast.IndexExpr); ok {
-							if innerSel, ok := indexExpr.X.(*ast.SelectorExpr); ok {
-								if innerIdent, ok := innerSel.X.(*ast.Ident); ok &&
-									innerIdent.Name == helperRecvVar &&
-									innerSel.Sel.Name == fieldName {
-									if ki, ok := indexExpr.Index.(*ast.Ident); ok && ki.Name == keyVar {
-										out[fieldName] = true
-									}
-								}
-							}
-						}
-					}
-					return true
-				})
-				return true
-			}
-
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			if isConditionallyEvaluated(call, helperParentMap) &&
-				!isWithinIfInit(call, helperParentMap) &&
-				!isGuardedValidateCall(pass, call, helperParentMap) {
-				return true
-			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
+			sel, ok := stripParens(call.Fun).(*ast.SelectorExpr)
 			if !ok || sel.Sel.Name != "Validate" {
 				return true
 			}
-			innerSel, ok := sel.X.(*ast.SelectorExpr)
+			if !isAllowedDelegationEval(pass, call, sel.X, helperRecvVar, helperParentMap, false) {
+				return true
+			}
+			innerSel, ok := stripParens(sel.X).(*ast.SelectorExpr)
 			if !ok {
 				return true
 			}
 			if helperRecvVar != "" {
-				if id, ok := innerSel.X.(*ast.Ident); ok && id.Name == helperRecvVar {
+				if id, ok := stripParens(innerSel.X).(*ast.Ident); ok && id.Name == helperRecvVar {
 					out[innerSel.Sel.Name] = true
 				}
 			}
@@ -676,9 +482,6 @@ func findHelperFunctionDelegations(
 		if !ok {
 			return true
 		}
-		if isConditionallyEvaluated(call, parentMap) && !isWithinIfInit(call, parentMap) {
-			return true
-		}
 
 		helperName := calledFunctionName(call.Fun)
 		if helperName == "" {
@@ -695,7 +498,11 @@ func findHelperFunctionDelegations(
 			if paramIndex >= len(call.Args) {
 				continue
 			}
-			fieldName, ok := delegatedFieldNameForArg(pass, call.Args[paramIndex], recvVarName, aliasBindings, call.Pos())
+			arg := call.Args[paramIndex]
+			if !isAllowedDelegationEval(pass, call, arg, recvVarName, parentMap, true) {
+				continue
+			}
+			fieldName, ok := delegatedFieldNameForArg(pass, arg, recvVarName, aliasBindings, call.Pos())
 			if ok {
 				out[fieldName] = true
 			}
@@ -818,13 +625,18 @@ func delegatedFieldNameForArg(
 		return "", false
 	}
 
-	if sel, ok := stripParens(arg).(*ast.SelectorExpr); ok {
+	unwrapped := stripParens(arg)
+	if unary, ok := unwrapped.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		unwrapped = stripParens(unary.X)
+	}
+
+	if sel, ok := unwrapped.(*ast.SelectorExpr); ok {
 		if ident, ok := stripParens(sel.X).(*ast.Ident); ok && ident.Name == recvVarName {
 			return sel.Sel.Name, true
 		}
 	}
 
-	aliasKey := targetKeyForExpr(pass, stripParens(arg))
+	aliasKey := targetKeyForExpr(pass, unwrapped)
 	if aliasKey == "" {
 		return "", false
 	}
@@ -886,16 +698,22 @@ func functionParamNames(fields *ast.FieldList) []string {
 // types (*ast.Ident), qualified name for imported types (*ast.SelectorExpr),
 // and handles pointer embeds (*ast.StarExpr). Returns "" if unrecognized.
 func embeddedFieldTypeName(expr ast.Expr) string {
-	// Unwrap pointer: *Name → Name
-	if star, ok := expr.(*ast.StarExpr); ok {
-		expr = star.X
+	for {
+		expr = stripParens(expr)
+		switch e := expr.(type) {
+		case *ast.StarExpr:
+			expr = e.X
+		case *ast.IndexExpr:
+			expr = e.X
+		case *ast.IndexListExpr:
+			expr = e.X
+		case *ast.Ident:
+			return e.Name
+		case *ast.SelectorExpr:
+			// Imported type: pkg.Name — the field key is just Name.
+			return e.Sel.Name
+		default:
+			return ""
+		}
 	}
-	switch e := expr.(type) {
-	case *ast.Ident:
-		return e.Name
-	case *ast.SelectorExpr:
-		// Imported type: pkg.Name — the field key is just Name.
-		return e.Sel.Name
-	}
-	return ""
 }

@@ -113,6 +113,11 @@ func loadConfig(path string, strictMissing bool) (*ExceptionConfig, error) {
 		return nil, err
 	}
 	cfg.Settings.IncludePackages = normalizedPrefixes
+	normalizedExcludes, err := normalizeExcludePaths(cfg.Settings.ExcludePaths)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Settings.ExcludePaths = normalizedExcludes
 
 	cfg.matchCounts = make(map[int]int, len(cfg.Exceptions))
 
@@ -222,6 +227,21 @@ func normalizeIncludePackagePrefixes(prefixes []string) ([]string, error) {
 	return normalized, nil
 }
 
+func normalizeExcludePaths(paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	normalized := make([]string, 0, len(paths))
+	for i, ep := range paths {
+		trimmed := strings.TrimSpace(ep)
+		if trimmed == "" {
+			return nil, fmt.Errorf("parsing config TOML: settings.exclude_paths[%d]: empty path pattern", i)
+		}
+		normalized = append(normalized, trimmed)
+	}
+	return normalized, nil
+}
+
 // isExcepted checks whether a qualified name (e.g., "pkg.Type.Field")
 // matches any exception pattern in the config.
 //
@@ -229,14 +249,10 @@ func normalizeIncludePackagePrefixes(prefixes []string) ([]string, error) {
 // A 2-segment pattern matches against the name with the package prefix
 // stripped, enabling backward-compatible exception definitions.
 func (c *ExceptionConfig) isExcepted(qualifiedName string) bool {
-	// Also try matching without the package prefix for 2-segment patterns.
-	stripped := qualifiedName
-	if _, after, ok := strings.Cut(qualifiedName, "."); ok {
-		stripped = after
-	}
+	stripped := strippedQualifiedName(qualifiedName)
 
 	for i, exc := range c.Exceptions {
-		if matchPattern(exc.Pattern, qualifiedName) || matchPattern(exc.Pattern, stripped) {
+		if matchExceptionPattern(exc.Pattern, qualifiedName, stripped) {
 			if c.matchCounts != nil {
 				c.matchCounts[i]++
 			}
@@ -252,16 +268,13 @@ func (c *ExceptionConfig) isExcepted(qualifiedName string) bool {
 // suppressing product-safety checks that append ".<category>" to a function
 // name.
 func (c *ExceptionConfig) isCategoryExcepted(qualifiedName, category string) bool {
-	stripped := qualifiedName
-	if _, after, ok := strings.Cut(qualifiedName, "."); ok {
-		stripped = after
-	}
+	stripped := strippedQualifiedName(qualifiedName)
 
 	for i, exc := range c.Exceptions {
 		if !exceptionPatternHasCategory(exc.Pattern, category) {
 			continue
 		}
-		if matchPattern(exc.Pattern, qualifiedName) || matchPattern(exc.Pattern, stripped) {
+		if matchExceptionPattern(exc.Pattern, qualifiedName, stripped) {
 			if c.matchCounts != nil {
 				c.matchCounts[i]++
 			}
@@ -269,6 +282,35 @@ func (c *ExceptionConfig) isCategoryExcepted(qualifiedName, category string) boo
 		}
 	}
 	return false
+}
+
+func strippedQualifiedName(qualifiedName string) string {
+	if _, after, ok := strings.Cut(qualifiedName, "."); ok {
+		return after
+	}
+	return qualifiedName
+}
+
+func matchExceptionPattern(pattern, qualifiedName, stripped string) bool {
+	if matchPattern(pattern, qualifiedName) {
+		return true
+	}
+	if stripped == qualifiedName {
+		return false
+	}
+	// Strip-package-prefix matching applies to 2-segment patterns against
+	// 2-segment stripped targets, and to return-value wildcards (e.g.
+	// "*.View.return.0" against "fakeModel.View.return.0") while preventing
+	// general 3-segment patterns like "pkg.Type.*" or "*.*.name" from colliding
+	// across 4-segment method parameter names.
+	patternDots := strings.Count(pattern, ".")
+	strippedDots := strings.Count(stripped, ".")
+	if patternDots == 1 && strippedDots == 1 {
+		return matchPattern(pattern, stripped)
+	}
+	return strings.Contains(pattern, ".return.") &&
+		patternDots == strippedDots &&
+		matchPattern(pattern, stripped)
 }
 
 func exceptionPatternHasCategory(pattern, category string) bool {
@@ -286,6 +328,9 @@ func (c *ExceptionConfig) isSkippedType(typeName string) bool {
 func (c *ExceptionConfig) isExcludedPath(filePath string) bool {
 	normalizedPath := strings.ReplaceAll(filepath.ToSlash(filePath), "\\", "/")
 	for _, ep := range c.Settings.ExcludePaths {
+		if ep == "" {
+			continue
+		}
 		normalizedExclude := strings.ReplaceAll(filepath.ToSlash(ep), "\\", "/")
 		if strings.Contains(normalizedPath, normalizedExclude) {
 			return true

@@ -111,7 +111,7 @@ func ValidateBeforeUse(raw string) { // want `parameter "raw" of cfa_castvalidat
 
 // ValidateBeforeTypedReturn is safe because the value reaches the successful
 // return only after validation and the failure return propagates the error.
-func ValidateBeforeTypedReturn(raw string) (CommandName, error) { // want `parameter "raw" of cfa_castvalidation\.ValidateBeforeTypedReturn uses primitive type string`
+func ValidateBeforeTypedReturn(raw string) (CommandName, error) { // want ValidateBeforeTypedReturn:"protocol-summary:v5:cfa_castvalidation:cfa_castvalidation.ValidateBeforeTypedReturn:1" `parameter "raw" of cfa_castvalidation\.ValidateBeforeTypedReturn uses primitive type string`
 	x := CommandName(raw)
 	if err := x.Validate(); err != nil {
 		return "", err

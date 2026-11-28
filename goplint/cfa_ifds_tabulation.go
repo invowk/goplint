@@ -749,15 +749,27 @@ func (graph interprocSupergraph) returnEdgesForCallWithControl(
 	callSite, calleeFunc string,
 	control protocolAnalysisControl,
 ) ([]interprocEdge, bool) {
-	out := make([]interprocEdge, 0)
-	for _, edge := range graph.Edges {
-		if feasibilityDeadlineReached(control) {
-			return nil, true
+	if feasibilityDeadlineReached(control) {
+		return nil, true
+	}
+	var out []interprocEdge
+	if graph.returnsByCallSite != nil && graph.indexedEdgeCount == len(graph.Edges) && len(graph.Edges) > 0 {
+		candidates := graph.returnsByCallSite[interprocReturnIndexKey{callSite: callSite, calleeFunc: calleeFunc}]
+		if len(candidates) == 0 {
+			return nil, false
 		}
-		if edge.Kind != interprocEdgeReturn || edge.CallSite != callSite || edge.From.FuncKey != calleeFunc {
-			continue
+		out = append([]interprocEdge(nil), candidates...)
+	} else {
+		out = make([]interprocEdge, 0)
+		for _, edge := range graph.Edges {
+			if feasibilityDeadlineReached(control) {
+				return nil, true
+			}
+			if edge.Kind != interprocEdgeReturn || edge.CallSite != callSite || edge.From.FuncKey != calleeFunc {
+				continue
+			}
+			out = append(out, edge)
 		}
-		out = append(out, edge)
 	}
 	slices.SortFunc(out, func(left, right interprocEdge) int {
 		leftKey := fmt.Sprintf("%s|%s", left.From.Key(), left.To.Key())

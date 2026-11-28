@@ -5,6 +5,7 @@ package goplint
 import (
 	"flag"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 
@@ -17,7 +18,7 @@ type analyzerHarness struct {
 	state    *flagState
 }
 
-var analysistestParallelLimiter = make(chan struct{}, 2)
+var analysistestParallelLimiter = make(chan struct{}, max(4, runtime.GOMAXPROCS(0)))
 
 func newAnalyzerHarness() analyzerHarness {
 	state := &flagState{}

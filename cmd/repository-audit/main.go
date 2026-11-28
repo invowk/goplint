@@ -16,7 +16,6 @@ import (
 
 	"github.com/invowk/goplint/goplint"
 	"github.com/invowk/goplint/internal/repositoryaudit"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 func main() {
@@ -25,7 +24,7 @@ func main() {
 	analyzer := flag.String("analyzer", "bin/goplint", "root-relative analyzer binary")
 	baseline := flag.String("baseline", "baseline.toml", "root-relative baseline")
 	exceptions := flag.String("exceptions", "exceptions.toml", "root-relative exceptions config")
-	manifest := flag.String("semantic-manifest", "spec/soundness-gate.v1.json", "root-relative governing semantic manifest")
+	manifest := flag.String("semantic-manifest", "spec/semantic-rules.v1.json", "root-relative governing semantic manifest")
 	packages := flag.String("packages", "./...", "comma-separated canonical package patterns")
 	cachePolicy := flag.String("cache-policy", "inherited", "reviewed analyzer cache policy label")
 	output := flag.String("output", os.Getenv("GOPLINT_REPOSITORY_AUDIT_PATH"), "absolute immutable repository-audit path")
@@ -59,7 +58,7 @@ func execute(ctx context.Context, options commandOptions) error {
 		}
 		return nil
 	}
-	workspaceDigest, err := soundnessgate.WorkspaceDigest(ctx, options.root)
+	workspaceDigest, err := repositoryaudit.WorkspaceDigest(ctx, options.root)
 	if err != nil {
 		return fmt.Errorf("calculate repository workspace digest: %w", err)
 	}

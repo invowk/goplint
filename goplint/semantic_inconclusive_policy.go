@@ -9,6 +9,12 @@ import (
 
 const alwaysVisibleBaselinePolicy = "always-visible"
 
+type semanticCoverageRule struct {
+	Category       string   `json:"category"`
+	OutcomeDomain  []string `json:"outcome_domain"`
+	BaselinePolicy string   `json:"baseline_policy"`
+}
+
 // protocolPolicySuppressesDefiniteFinding consults suppression policy only for
 // a classified definite violation. Safe and inconclusive outcomes bypass every
 // policy callback, so uncertainty remains visible and policy audit counters are

@@ -3,6 +3,7 @@
 package goplint
 
 import (
+	"go/ast"
 	"sort"
 
 	"golang.org/x/tools/go/analysis"
@@ -21,10 +22,20 @@ func buildInterprocSupergraphFromCFGWithResolution(
 	cfg *gocfg.CFG,
 	funcKey string,
 ) interprocSupergraph {
+	return buildInterprocSupergraphFromCFGWithSSA(pass, nil, cfg, funcKey)
+}
+
+//plint:ignore -- internal protocol helper
+func buildInterprocSupergraphFromCFGWithSSA(
+	pass *analysis.Pass,
+	ssaRes *ssaResult,
+	cfg *gocfg.CFG,
+	funcKey string,
+) interprocSupergraph {
 	if cfg == nil {
 		return newInterprocSupergraph()
 	}
-	return buildInterprocSupergraphFromBlocksWithResolution(pass, cfg.Blocks, funcKey)
+	return buildInterprocSupergraphFromBlocksCanonical(pass, ssaRes, cfg.Blocks, funcKey, true)
 }
 
 func buildInterprocSupergraphFromReachableBlocks(defBlock *gocfg.Block, funcKey string) interprocSupergraph {
@@ -37,24 +48,27 @@ func buildInterprocSupergraphFromReachableBlocksWithResolution(
 	defBlock *gocfg.Block,
 	funcKey string,
 ) interprocSupergraph {
+	return buildInterprocSupergraphFromReachableBlocksWithSSA(pass, nil, defBlock, funcKey)
+}
+
+//plint:ignore -- internal protocol helper
+func buildInterprocSupergraphFromReachableBlocksWithSSA(
+	pass *analysis.Pass,
+	ssaRes *ssaResult,
+	defBlock *gocfg.Block,
+	funcKey string,
+) interprocSupergraph {
 	blocks := collectReachableBlocks(defBlock)
-	return buildInterprocSupergraphFromBlocksWithResolution(pass, blocks, funcKey)
+	return buildInterprocSupergraphFromBlocksCanonical(pass, ssaRes, blocks, funcKey, true)
 }
 
 func buildInterprocSupergraphFromBlocks(blocks []*gocfg.Block, funcKey string) interprocSupergraph {
-	return buildInterprocSupergraphFromBlocksCanonical(nil, blocks, funcKey, false)
-}
-
-func buildInterprocSupergraphFromBlocksWithResolution(
-	pass *analysis.Pass,
-	blocks []*gocfg.Block,
-	funcKey string,
-) interprocSupergraph {
-	return buildInterprocSupergraphFromBlocksCanonical(pass, blocks, funcKey, true)
+	return buildInterprocSupergraphFromBlocksCanonical(nil, nil, blocks, funcKey, false)
 }
 
 func buildInterprocSupergraphFromBlocksCanonical(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	blocks []*gocfg.Block,
 	funcKey string,
 	resolve bool,
@@ -63,9 +77,10 @@ func buildInterprocSupergraphFromBlocksCanonical(
 	if len(blocks) == 0 {
 		return graph
 	}
-	var ssaRes *ssaResult
 	if resolve && pass != nil {
-		ssaRes = buildSSAForPass(pass)
+		if !ssaRes.matchesPass(pass) {
+			ssaRes = buildSSAForPass(pass)
+		}
 		graph.callEventIndex = buildProtocolCallEventIndex(pass, ssaRes)
 		graph.procedureIndex = buildProtocolProcedureIndex(pass, ssaRes)
 	}
@@ -80,7 +95,10 @@ func buildInterprocSupergraphFromBlocksCanonical(
 	}
 
 	cache := make(map[string]*interprocFunctionSummary)
-	noReturnCalls := noReturnCallResolver{ssa: ssaRes}
+	noReturnCalls := noReturnCallResolver{
+		ssa:                ssaRes,
+		hasDeferredRecover: blocksHaveDeferredRecover(pass, blocks),
+	}
 	predicateValues := buildCFGSSAValueIndexFromResult(noReturnCalls.ssa)
 	mayReturn := computeProtocolMayReturn(pass, noReturnCalls)
 	for key, returns := range mayReturn {
@@ -130,6 +148,27 @@ func buildInterprocSupergraphFromBlocksCanonical(
 						CallSite: callNode.Key(), Reason: reason,
 					})
 				}
+				if event.ShortCircuitConditional {
+					joinNode := interprocNodeID{
+						FuncKey:     funcKey,
+						BlockIndex:  block.Index,
+						NodeIndex:   nodeIndex,
+						CallOrdinal: ordinal + 1,
+						Kind:        interprocNodeKindCFG,
+					}
+					var joinAST ast.Node
+					if _, isRet := node.(*ast.ReturnStmt); isRet {
+						joinAST = node
+					}
+					graph.addNode(joinNode, joinAST)
+					graph.addEdge(interprocEdge{From: continuationNode, To: joinNode, Kind: interprocEdgeIntra})
+					if canContinue {
+						graph.addEdge(interprocEdge{From: returnNode, To: joinNode, Kind: interprocEdgeIntra})
+					}
+					continuationNode = joinNode
+					canContinue = true
+					continue
+				}
 				if !canContinue {
 					break
 				}
@@ -159,6 +198,7 @@ func buildInterprocSupergraphFromBlocksCanonical(
 			graph.functionExitNodes[continuationNode.Key()] = true
 		}
 	}
+	graph.buildEdgeIndex()
 	return graph
 }
 

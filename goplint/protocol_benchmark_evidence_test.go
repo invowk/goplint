@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/invowk/goplint/internal/protocoloracle"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 func TestEmitProtocolBenchmarkEvidence(t *testing.T) {
@@ -17,23 +16,16 @@ func TestEmitProtocolBenchmarkEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBoundsManifest() error: %v", err)
 	}
-	observations := []soundnessgate.ObservedMember{
-		{PopulationID: "analyzer-benchmarks", MemberID: "BenchmarkProtocolGeneratedAnalyzer"},
-	}
-	if err := protocoloracle.Enumerate(manifest, func(program protocoloracle.Program) error {
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "generated-programs",
-			MemberID:     program.CaseID,
-		})
+	programCount := 0
+	if err := protocoloracle.Enumerate(manifest, func(protocoloracle.Program) error {
+		programCount++
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	programCount := len(observations) - 1
 	if programCount != manifest.Blocking.ExpectedProgramCount || programCount == 0 {
 		t.Fatalf("benchmark corpus count = %d, want %d", programCount, manifest.Blocking.ExpectedProgramCount)
 	}
-	emitSoundnessSubgateReport(t, observedPopulations(t, observations))
 }
 
 func TestGeneratedAnalyzerBenchmarkRejectsReferenceOnlyEvidence(t *testing.T) {

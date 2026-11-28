@@ -117,7 +117,7 @@ func (planner constructorDeferredPlanner) returnEffect(
 	target castTarget,
 	initiallyValidated bool,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
-	if returned == nil || planner.errorResult == nil || len(planner.registrations) == 0 {
+	if returned == nil || len(planner.registrations) == 0 {
 		return ideEdgeFuncIdentity, pathOutcomeReasonNone
 	}
 	returnLocation, mapped := planner.locations[returned]
@@ -576,8 +576,11 @@ func buildProtocolDeferredErrorProgram(
 		target:            target,
 		errorLoadKeys:     make(map[string]bool),
 	}
-	if pass == nil || procedure.Function == nil || errorResult == nil {
+	if pass == nil || procedure.Function == nil {
 		program.buildReason = pathOutcomeReasonMissingSSA
+		return program
+	}
+	if errorResult == nil {
 		return program
 	}
 	type rawStore struct {

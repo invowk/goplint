@@ -253,6 +253,7 @@ func refineBoundaryRequestResult(
 	findingID := boundaryRequestFindingID(pass, fn, param)
 	return refiner.Refine(cfgRefinementRequest{
 		Pass:          pass,
+		SSAResult:     solver.ssa,
 		Position:      param.pos,
 		CFG:           funcCFG,
 		Result:        result,

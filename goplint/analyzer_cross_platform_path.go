@@ -73,12 +73,16 @@ func inspectCrossPlatformPath(
 	// any reassignment that doesn't preserve provenance.
 	cueFedOriginType := make(map[*types.Var]*types.TypeName)
 
-	// guardedVars holds variables passed as the first argument to
-	// strings.HasPrefix(<var>, "/"). The HasPrefix call must lexically precede
-	// the IsAbs site for the suppression to apply, which AST.Inspect's
-	// depth-first source-order traversal naturally enforces because we record
-	// guards and check them in the same pass.
+	// varAliases records provenance through assignments like `s := string(wd)` or
+	// `cleaned := filepath.Clean(s)` back to the originating *types.Var so a
+	// HasPrefix(wd, "/") guard protects downstream derived variables.
+	varAliases := make(map[*types.Var]*types.Var)
+
+	// guardedVars tracks variables guarded by strings.HasPrefix(..., "/")
+	// along dominating/enclosing conditions (either enclosing if/&&/|| or
+	// top-level early return guards).
 	guardedVars := make(map[*types.Var]bool)
+	parentMap := buildParentMap(fn.Body)
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		if n == nil {
@@ -88,25 +92,28 @@ func inspectCrossPlatformPath(
 		switch node := n.(type) {
 		case *ast.AssignStmt:
 			recordFromSlashAssignments(pass, node, fromSlashOriginal)
-			recordCueFedAssignments(pass, node, cueFedOriginType)
+			recordCueFedAssignments(pass, node, cueFedOriginType, varAliases)
+		case *ast.ValueSpec:
+			recordFromSlashValueSpec(pass, node, fromSlashOriginal)
+			recordCueFedValueSpec(pass, node, cueFedOriginType, varAliases)
 		case *ast.CallExpr:
-			if v := stringsHasPrefixSlashOperand(pass, node); v != nil {
+			if v := stringsHasPrefixSlashOperand(pass, node, varAliases); v != nil && isGuardInScopeForBlock(node, fn.Body, parentMap) {
 				guardedVars[v] = true
 			}
-			if !isFilepathIsAbsCall(pass, node) || len(node.Args) != 1 {
+			if !isFilepathIsAbsCall(pass, node) || len(node.Args) != 1 || hasIgnoreAtPos(pass, node.Pos()) {
 				return true
 			}
 			// V1 path: arg traces back to filepath.FromSlash(x).
 			if origin := isAbsArgOriginVar(pass, node.Args[0], fromSlashOriginal); origin != nil {
-				if !guardedVars[origin] {
+				if !isVarGuardedAtCall(origin, node, guardedVars, parentMap, pass, varAliases) {
 					reportCrossPlatformPathFinding(pass, node, funcQualName, bl)
 				}
 				return true
 			}
 			// V2 path: arg's underlying type carries //goplint:cue-fed-path,
 			// either directly or via tracked assignment provenance.
-			if originVar, typeName := isAbsArgCueFedOrigin(pass, node.Args[0], cueFedOriginType); typeName != nil {
-				if originVar != nil && guardedVars[originVar] {
+			if originVar, typeName := isAbsArgCueFedOrigin(pass, node.Args[0], cueFedOriginType, varAliases); typeName != nil {
+				if originVar != nil && isVarGuardedAtCall(originVar, node, guardedVars, parentMap, pass, varAliases) {
 					return true
 				}
 				reportCueFedPathFinding(pass, node, funcQualName, typeName.Name(), bl)
@@ -151,7 +158,12 @@ func recordFromSlashAssignments(pass *analysis.Pass, assign *ast.AssignStmt, fro
 // recordCueFedAssignments updates cueFedOriginType for assignments whose RHS
 // expression resolves to a CUE-fed-path-typed origin via known-shape transformations.
 // Any other assignment to a previously tracked variable removes it from the map.
-func recordCueFedAssignments(pass *analysis.Pass, assign *ast.AssignStmt, cueFedOriginType map[*types.Var]*types.TypeName) {
+func recordCueFedAssignments(
+	pass *analysis.Pass,
+	assign *ast.AssignStmt,
+	cueFedOriginType map[*types.Var]*types.TypeName,
+	varAliases map[*types.Var]*types.Var,
+) {
 	if pass == nil || pass.TypesInfo == nil || assign == nil {
 		return
 	}
@@ -170,19 +182,77 @@ func recordCueFedAssignments(pass *analysis.Pass, assign *ast.AssignStmt, cueFed
 		}
 		if typeName := cueFedTypeOfExpr(pass, assign.Rhs[idx], cueFedOriginType); typeName != nil {
 			cueFedOriginType[v] = typeName
+			if originVar := cueFedOriginVar(pass, assign.Rhs[idx], varAliases); originVar != nil {
+				varAliases[v] = originVar
+			} else {
+				delete(varAliases, v)
+			}
 			continue
 		}
 		// Reassignment from a non-cue-fed source clears the tracker.
 		delete(cueFedOriginType, v)
+		delete(varAliases, v)
+	}
+}
+
+func recordFromSlashValueSpec(pass *analysis.Pass, spec *ast.ValueSpec, fromSlashOriginal map[*types.Var]*types.Var) {
+	if pass == nil || pass.TypesInfo == nil || spec == nil || len(spec.Names) != len(spec.Values) {
+		return
+	}
+	for idx, lhs := range spec.Names {
+		if lhs.Name == "_" {
+			continue
+		}
+		v, ok := pass.TypesInfo.ObjectOf(lhs).(*types.Var)
+		if !ok {
+			continue
+		}
+		if originVar := fromSlashCallOriginVar(pass, spec.Values[idx]); originVar != nil {
+			fromSlashOriginal[v] = originVar
+			continue
+		}
+		delete(fromSlashOriginal, v)
+	}
+}
+
+func recordCueFedValueSpec(
+	pass *analysis.Pass,
+	spec *ast.ValueSpec,
+	cueFedOriginType map[*types.Var]*types.TypeName,
+	varAliases map[*types.Var]*types.Var,
+) {
+	if pass == nil || pass.TypesInfo == nil || spec == nil || len(spec.Names) != len(spec.Values) {
+		return
+	}
+	for idx, lhs := range spec.Names {
+		if lhs.Name == "_" {
+			continue
+		}
+		v, ok := pass.TypesInfo.ObjectOf(lhs).(*types.Var)
+		if !ok {
+			continue
+		}
+		if typeName := cueFedTypeOfExpr(pass, spec.Values[idx], cueFedOriginType); typeName != nil {
+			cueFedOriginType[v] = typeName
+			if originVar := cueFedOriginVar(pass, spec.Values[idx], varAliases); originVar != nil {
+				varAliases[v] = originVar
+			} else {
+				delete(varAliases, v)
+			}
+			continue
+		}
+		delete(cueFedOriginType, v)
+		delete(varAliases, v)
 	}
 }
 
 // fromSlashCallOriginVar reports whether expr is a call to filepath.FromSlash;
 // if so, it returns the *types.Var that the call's single argument
-// resolves to (after unwrapping string(...) conversions), or nil if the
-// argument is not a simple variable reference.
+// resolves to (after unwrapping provenance-preserving calls and string(...)
+// conversions), or nil if the argument is not a simple variable reference.
 func fromSlashCallOriginVar(pass *analysis.Pass, expr ast.Expr) *types.Var {
-	call, ok := expr.(*ast.CallExpr)
+	unwrapped := unwrapCrossPlatformExpr(pass, expr, false)
+	call, ok := unwrapped.(*ast.CallExpr)
 	if !ok {
 		return nil
 	}
@@ -203,9 +273,10 @@ func isAbsArgOriginVar(pass *analysis.Pass, arg ast.Expr, fromSlashOriginal map[
 	if origin := fromSlashCallOriginVar(pass, arg); origin != nil {
 		return origin
 	}
-	// Indirect case: filepath.IsAbs(nativePath) where nativePath was assigned
-	// earlier from filepath.FromSlash(x).
-	v := varRefThroughStringConversion(pass, arg)
+	// Indirect case: filepath.IsAbs(nativePath) or filepath.IsAbs(filepath.Clean(nativePath))
+	// where nativePath was assigned earlier from filepath.FromSlash(x).
+	unwrapped := unwrapCrossPlatformExpr(pass, arg, false)
+	v := varRefThroughStringConversion(pass, unwrapped)
 	if v == nil {
 		return nil
 	}
@@ -220,18 +291,18 @@ func isAbsArgCueFedOrigin(
 	pass *analysis.Pass,
 	arg ast.Expr,
 	cueFedOriginType map[*types.Var]*types.TypeName,
+	varAliases map[*types.Var]*types.Var,
 ) (*types.Var, *types.TypeName) {
 	if arg == nil {
 		return nil, nil
 	}
 	// Direct case: filepath.IsAbs(string(workDir)) or filepath.IsAbs(myFsPath).
 	if typeName := cueFedTypeOfExpr(pass, arg, cueFedOriginType); typeName != nil {
-		// Try to extract the variable being checked, for suppression tracking.
-		v := varRefThroughStringConversion(pass, arg)
+		v := cueFedOriginVar(pass, arg, varAliases)
 		return v, typeName
 	}
 	// Indirect case: arg is a variable assigned earlier from a cue-fed origin.
-	v := varRefThroughStringConversion(pass, arg)
+	v := cueFedOriginVar(pass, arg, varAliases)
 	if v == nil {
 		return nil, nil
 	}
@@ -242,9 +313,8 @@ func isAbsArgCueFedOrigin(
 }
 
 // cueFedTypeOfExpr returns the named type carrying CueFedPathFact that expr
-// resolves to, traversing through string(...) conversions, strings.TrimSpace,
-// filepath.FromSlash, filepath.Clean, and path.Clean. Returns nil when the
-// expression doesn't trace to a CUE-fed-typed value.
+// resolves to, traversing through string(...) conversions, .String() calls on
+// CUE-fed types, and known whitelisted path/string transformations.
 func cueFedTypeOfExpr(
 	pass *analysis.Pass,
 	expr ast.Expr,
@@ -253,29 +323,7 @@ func cueFedTypeOfExpr(
 	if pass == nil || pass.TypesInfo == nil || expr == nil {
 		return nil
 	}
-	// Strip provenance-preserving wrappers: string(...) conversions and
-	// known whitelisted single-arg calls that preserve absoluteness.
-	for {
-		call, ok := expr.(*ast.CallExpr)
-		if !ok || len(call.Args) != 1 {
-			break
-		}
-		// Type conversion `string(x)` — preserves provenance.
-		if tv, ok := pass.TypesInfo.Types[call.Fun]; ok && tv.IsType() {
-			if basic, ok := tv.Type.(*types.Basic); ok && basic.Kind() == types.String {
-				expr = call.Args[0]
-				continue
-			}
-		}
-		// Whitelisted single-arg path/string transformations that preserve
-		// absoluteness and "leading slash" semantics.
-		if isProvenancePreservingCall(pass, call) {
-			expr = call.Args[0]
-			continue
-		}
-		break
-	}
-	// Look at the type of the resulting expression.
+	expr = unwrapCrossPlatformExpr(pass, expr, true)
 	exprType := pass.TypesInfo.TypeOf(expr)
 	if exprType != nil {
 		if typeName := cueFedTypeNameForType(pass, exprType); typeName != nil {
@@ -284,7 +332,7 @@ func cueFedTypeOfExpr(
 	}
 	// If the expression is an identifier to a tracked variable, fall back
 	// to the assignment-provenance map.
-	ident, ok := expr.(*ast.Ident)
+	ident, ok := stripParens(expr).(*ast.Ident)
 	if !ok {
 		return nil
 	}
@@ -299,11 +347,47 @@ func cueFedTypeOfExpr(
 	return nil
 }
 
+func unwrapCrossPlatformExpr(pass *analysis.Pass, expr ast.Expr, includeFromSlash bool) ast.Expr {
+	for {
+		expr = stripParens(expr)
+		call, ok := expr.(*ast.CallExpr)
+		if !ok {
+			return expr
+		}
+		// Type conversion `string(x)` — preserves provenance.
+		if len(call.Args) == 1 {
+			if tv, ok := pass.TypesInfo.Types[call.Fun]; ok && tv.IsType() {
+				if basic, ok := types.Unalias(tv.Type).(*types.Basic); ok && basic.Kind() == types.String {
+					expr = call.Args[0]
+					continue
+				}
+			}
+		}
+		if len(call.Args) == 0 {
+			if sel, ok := stripParens(call.Fun).(*ast.SelectorExpr); ok && sel.Sel.Name == "String" {
+				if cueFedTypeNameForType(pass, pass.TypesInfo.TypeOf(sel.X)) != nil {
+					expr = sel.X
+					continue
+				}
+			}
+		}
+		if includeFromSlash && isCallToPathFilepathFunc(pass, call, "FromSlash") && len(call.Args) == 1 {
+			expr = call.Args[0]
+			continue
+		}
+		if isProvenancePreservingCall(pass, call, includeFromSlash) {
+			expr = call.Args[0]
+			continue
+		}
+		return expr
+	}
+}
+
 // isProvenancePreservingCall reports whether the call is one of the known
-// single-arg transformations whose argument's CUE-fed-path provenance is
+// transformations whose first argument's CUE-fed-path provenance is
 // preserved through to the result for absoluteness purposes.
-func isProvenancePreservingCall(pass *analysis.Pass, call *ast.CallExpr) bool {
-	if pass == nil || pass.TypesInfo == nil || call == nil || len(call.Args) != 1 {
+func isProvenancePreservingCall(pass *analysis.Pass, call *ast.CallExpr, includeFromSlash bool) bool {
+	if pass == nil || pass.TypesInfo == nil || call == nil || len(call.Args) == 0 {
 		return false
 	}
 	sel, ok := call.Fun.(*ast.SelectorExpr)
@@ -317,17 +401,21 @@ func isProvenancePreservingCall(pass *analysis.Pass, call *ast.CallExpr) bool {
 	switch obj.Pkg().Path() {
 	case "strings":
 		switch sel.Sel.Name {
-		case "TrimSpace", "TrimLeft", "TrimRight", "Trim", "TrimPrefix", "TrimSuffix":
-			return true
+		case "TrimSpace":
+			return len(call.Args) == 1
+		case "TrimLeft", "TrimRight", "Trim", "TrimPrefix", "TrimSuffix":
+			return len(call.Args) == 2
 		}
 	case "path/filepath":
 		switch sel.Sel.Name {
-		case "FromSlash", "ToSlash", "Clean":
-			return true
+		case "FromSlash":
+			return includeFromSlash && len(call.Args) == 1
+		case "ToSlash", "Clean":
+			return len(call.Args) == 1
 		}
 	case "path":
 		if sel.Sel.Name == "Clean" {
-			return true
+			return len(call.Args) == 1
 		}
 	}
 	return false
@@ -362,7 +450,7 @@ func cueFedTypeNameForType(pass *analysis.Pass, t types.Type) *types.TypeName {
 // stringsHasPrefixSlashOperand returns the *types.Var passed as the first arg
 // of a strings.HasPrefix(<var>, "/") call (after unwrapping string conversions),
 // or nil if the call is not a "/"-prefix HasPrefix on a simple variable.
-func stringsHasPrefixSlashOperand(pass *analysis.Pass, call *ast.CallExpr) *types.Var {
+func stringsHasPrefixSlashOperand(pass *analysis.Pass, call *ast.CallExpr, varAliases map[*types.Var]*types.Var) *types.Var {
 	if pass == nil || pass.TypesInfo == nil || call == nil || len(call.Args) != 2 {
 		return nil
 	}
@@ -377,7 +465,128 @@ func stringsHasPrefixSlashOperand(pass *analysis.Pass, call *ast.CallExpr) *type
 	if !isSlashStringConstant(pass, call.Args[1]) {
 		return nil
 	}
-	return varRefThroughStringConversion(pass, call.Args[0])
+	return cueFedOriginVar(pass, call.Args[0], varAliases)
+}
+
+func cueFedOriginVar(pass *analysis.Pass, expr ast.Expr, varAliases map[*types.Var]*types.Var) *types.Var {
+	unwrapped := unwrapCrossPlatformExpr(pass, expr, true)
+	v := varRefThroughStringConversion(pass, unwrapped)
+	if v == nil {
+		return nil
+	}
+	seen := make(map[*types.Var]bool)
+	for !seen[v] {
+		seen[v] = true
+		origin, ok := varAliases[v]
+		if !ok || origin == nil {
+			break
+		}
+		v = origin
+	}
+	return v
+}
+
+func isGuardInScopeForBlock(call *ast.CallExpr, body *ast.BlockStmt, parentMap map[ast.Node]ast.Node) bool {
+	child := ast.Node(call)
+	for child != nil && child != body {
+		parent := parentMap[child]
+		switch p := parent.(type) {
+		case *ast.IfStmt:
+			if child == p.Cond || (p.Init != nil && isDescendantOrSelf(child, p.Init, parentMap)) {
+				// Top-level early-return guard dominates statements following it;
+				// non-returning if bodies do not dominate subsequent statements.
+				return blockEndsInReturn(p.Body) && !isInsideConditionalBranch(p, body, parentMap)
+			}
+			return false
+		case *ast.CaseClause, *ast.CommClause, *ast.FuncLit, *ast.ForStmt, *ast.RangeStmt:
+			return false
+		}
+		child = parent
+	}
+	return !isInsideConditionalBranch(call, body, parentMap)
+}
+
+func isInsideConditionalBranch(node ast.Node, stop ast.Node, parentMap map[ast.Node]ast.Node) bool {
+	child := node
+	for child != nil && child != stop {
+		parent := parentMap[child]
+		switch p := parent.(type) {
+		case *ast.IfStmt:
+			if child != p.Cond && (p.Init == nil || !isDescendantOrSelf(child, p.Init, parentMap)) {
+				return true
+			}
+		case *ast.CaseClause, *ast.CommClause, *ast.FuncLit, *ast.ForStmt, *ast.RangeStmt:
+			return true
+		}
+		child = parent
+	}
+	return false
+}
+
+func blockEndsInReturn(block *ast.BlockStmt) bool {
+	if block == nil || len(block.List) == 0 {
+		return false
+	}
+	_, ok := block.List[len(block.List)-1].(*ast.ReturnStmt)
+	return ok
+}
+
+func isVarGuardedAtCall(
+	origin *types.Var,
+	isAbsCall *ast.CallExpr,
+	guardedVars map[*types.Var]bool,
+	parentMap map[ast.Node]ast.Node,
+	pass *analysis.Pass,
+	varAliases map[*types.Var]*types.Var,
+) bool {
+	resolvedOrigin := origin
+	if varAliases != nil {
+		seen := make(map[*types.Var]bool)
+		for !seen[resolvedOrigin] {
+			seen[resolvedOrigin] = true
+			next, ok := varAliases[resolvedOrigin]
+			if !ok || next == nil {
+				break
+			}
+			resolvedOrigin = next
+		}
+	}
+	if guardedVars[origin] || guardedVars[resolvedOrigin] {
+		return true
+	}
+	// Check enclosing IfStmt conditions and same-expression && / || LHS guards.
+	child := ast.Node(isAbsCall)
+	for child != nil {
+		parent := parentMap[child]
+		switch p := parent.(type) {
+		case *ast.BinaryExpr:
+			if (p.Op == token.LAND || p.Op == token.LOR) && child == p.Y {
+				if exprHasSlashPrefixGuard(pass, p.X, resolvedOrigin, varAliases) {
+					return true
+				}
+			}
+		case *ast.IfStmt:
+			if p.Cond != nil && child != p.Cond && exprHasSlashPrefixGuard(pass, p.Cond, resolvedOrigin, varAliases) {
+				return true
+			}
+		}
+		child = parent
+	}
+	return false
+}
+
+func exprHasSlashPrefixGuard(pass *analysis.Pass, expr ast.Expr, target *types.Var, varAliases map[*types.Var]*types.Var) bool {
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if call, ok := n.(*ast.CallExpr); ok {
+			if v := stringsHasPrefixSlashOperand(pass, call, varAliases); v == target {
+				found = true
+				return false
+			}
+		}
+		return true
+	})
+	return found
 }
 
 // isSlashStringConstant reports whether expr is the constant string "/".

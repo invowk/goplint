@@ -49,92 +49,131 @@ func TestShouldSkipFunc(t *testing.T) {
 	}
 }
 
-func TestIsInterfaceMethodReturn(t *testing.T) {
+func TestInterfaceContractMethodExemption(t *testing.T) {
 	t.Parallel()
 
-	// Helpers to build FuncType with specific return types.
-	funcTypeWithResults := func(paramCount int, results ...*ast.Field) *ast.FuncType {
-		ft := &ast.FuncType{}
-		if paramCount > 0 {
-			fields := make([]*ast.Field, paramCount)
-			for i := range fields {
-				fields[i] = &ast.Field{Type: ast.NewIdent("int")}
+	src := `package fixture
+
+type T struct{}
+
+func (T) String() string            { return "" }
+func (T) Error() string             { return "" }
+func (T) GoString() string          { return "" }
+func (T) MarshalText() ([]byte, error)   { return nil, nil }
+func (T) MarshalBinary() ([]byte, error) { return nil, nil }
+func (T) MarshalJSON() ([]byte, error)   { return nil, nil }
+
+func (T) wrongString() int           { return 0 }
+func (T) GetName() string            { return "" }
+func String() string                 { return "" }
+func Error() string                  { return "" }
+`
+	// Include negative overloaded names on separate receivers so each method has a unique signature on its type.
+	src2 := `package fixture2
+
+type Bad1 struct{}
+func (Bad1) String() int { return 0 }
+func (Bad1) Error() int  { return 0 }
+func (Bad1) GoString() int { return 0 }
+func (Bad1) MarshalText() (string, error) { return "", nil }
+func (Bad1) MarshalBinary() (string, error) { return "", nil }
+func (Bad1) MarshalJSON() ([]byte, string) { return nil, "" }
+
+type Bad2 struct{}
+func (Bad2) String(x int) string { return "" }
+func (Bad2) Error() (string, error) { return "", nil }
+func (Bad2) MarshalText() []byte { return nil }
+func (Bad2) MarshalTextWrongErr() ([]byte, string) { return nil, "" }
+
+type Bad3 struct{}
+func (Bad3) Write(p ...byte) (int, error) { return 0, nil }
+func (Bad3) Set(s ...string) error { return nil }
+func (Bad3) UnmarshalJSON(p ...byte) error { return nil }
+`
+
+	checkDecls := func(t *testing.T, code string) (*analysis.Pass, map[string]*ast.FuncDecl) {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "fixture.go", code, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("ParseFile() error = %v", err)
+		}
+		info := &types.Info{
+			Defs: make(map[*ast.Ident]types.Object),
+		}
+		conf := types.Config{}
+		pkg, err := conf.Check("example.com/fixture", fset, []*ast.File{file}, info)
+		if err != nil {
+			t.Fatalf("types.Config.Check() error = %v", err)
+		}
+		pass := &analysis.Pass{
+			Fset:      fset,
+			Files:     []*ast.File{file},
+			Pkg:       pkg,
+			TypesInfo: info,
+		}
+		decls := make(map[string]*ast.FuncDecl)
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
 			}
-			ft.Params = &ast.FieldList{List: fields}
+			key := fn.Name.Name
+			if fn.Recv != nil && len(fn.Recv.List) > 0 {
+				if id, ok := fn.Recv.List[0].Type.(*ast.Ident); ok {
+					key = id.Name + "." + fn.Name.Name
+				}
+			}
+			decls[key] = fn
 		}
-		if len(results) > 0 {
-			ft.Results = &ast.FieldList{List: results}
-		}
-		return ft
+		return pass, decls
 	}
 
-	// Shorthand for common return type fields.
-	stringResult := &ast.Field{Type: ast.NewIdent("string")}
-	intResult := &ast.Field{Type: ast.NewIdent("int")}
-	errorResult := &ast.Field{Type: ast.NewIdent("error")}
-	byteSliceResult := &ast.Field{Type: &ast.ArrayType{Elt: ast.NewIdent("byte")}}
+	pass1, decls1 := checkDecls(t, src)
+	pass2, decls2 := checkDecls(t, src2)
 
 	tests := []struct {
-		name    string
-		hasRecv bool
-		fnName  string
-		fnType  *ast.FuncType // nil = no Type field
-		want    bool
+		name string
+		pass *analysis.Pass
+		fn   *ast.FuncDecl
+		want bool
 	}{
-		// Correct signatures — should be recognized as interface methods.
-		{name: "String() string", hasRecv: true, fnName: "String", fnType: funcTypeWithResults(0, stringResult), want: true},
-		{name: "Error() string", hasRecv: true, fnName: "Error", fnType: funcTypeWithResults(0, stringResult), want: true},
-		{name: "GoString() string", hasRecv: true, fnName: "GoString", fnType: funcTypeWithResults(0, stringResult), want: true},
-		{name: "MarshalText() ([]byte, error)", hasRecv: true, fnName: "MarshalText", fnType: funcTypeWithResults(0, byteSliceResult, errorResult), want: true},
-		{name: "MarshalBinary() ([]byte, error)", hasRecv: true, fnName: "MarshalBinary", fnType: funcTypeWithResults(0, byteSliceResult, errorResult), want: true},
-		{name: "MarshalJSON() ([]byte, error)", hasRecv: true, fnName: "MarshalJSON", fnType: funcTypeWithResults(0, byteSliceResult, errorResult), want: true},
-
-		// Wrong return types — name matches, count matches, but type is wrong.
-		{name: "String() int — wrong return type", hasRecv: true, fnName: "String", fnType: funcTypeWithResults(0, intResult), want: false},
-		{name: "Error() int — wrong return type", hasRecv: true, fnName: "Error", fnType: funcTypeWithResults(0, intResult), want: false},
-		{name: "GoString() int — wrong return type", hasRecv: true, fnName: "GoString", fnType: funcTypeWithResults(0, intResult), want: false},
-		{name: "MarshalText() (string, error) — wrong first result", hasRecv: true, fnName: "MarshalText", fnType: funcTypeWithResults(0, stringResult, errorResult), want: false},
-		{name: "MarshalText() ([]byte, string) — wrong second result", hasRecv: true, fnName: "MarshalText", fnType: funcTypeWithResults(0, byteSliceResult, stringResult), want: false},
-		{name: "MarshalBinary() (string, error) — wrong first result", hasRecv: true, fnName: "MarshalBinary", fnType: funcTypeWithResults(0, stringResult, errorResult), want: false},
-		{name: "MarshalJSON() ([]byte, string) — wrong second result", hasRecv: true, fnName: "MarshalJSON", fnType: funcTypeWithResults(0, byteSliceResult, stringResult), want: false},
-
-		// Wrong signatures — name matches but param/result count is wrong.
-		{name: "String(x int) string — has param", hasRecv: true, fnName: "String", fnType: funcTypeWithResults(1, stringResult), want: false},
-		{name: "Error() (string, error) — wrong result count", hasRecv: true, fnName: "Error", fnType: funcTypeWithResults(0, stringResult, errorResult), want: false},
-		{name: "MarshalText() []byte — wrong result count", hasRecv: true, fnName: "MarshalText", fnType: funcTypeWithResults(0, byteSliceResult), want: false},
-
-		// Not a method (no receiver).
-		{name: "String without receiver", hasRecv: false, fnName: "String", fnType: funcTypeWithResults(0, stringResult), want: false},
-		{name: "Error without receiver", hasRecv: false, fnName: "Error", fnType: funcTypeWithResults(0, stringResult), want: false},
-
-		// Other names.
-		{name: "other method", hasRecv: true, fnName: "GetName", fnType: funcTypeWithResults(0, stringResult), want: false},
-		{name: "regular func", hasRecv: false, fnName: "doSomething", fnType: funcTypeWithResults(0), want: false},
-
-		// Nil Type field — should not panic.
-		{name: "nil Type field", hasRecv: true, fnName: "String", fnType: nil, want: false},
+		{name: "T.String() string", pass: pass1, fn: decls1["T.String"], want: true},
+		{name: "T.Error() string", pass: pass1, fn: decls1["T.Error"], want: true},
+		{name: "T.GoString() string", pass: pass1, fn: decls1["T.GoString"], want: true},
+		{name: "T.MarshalText() ([]byte, error)", pass: pass1, fn: decls1["T.MarshalText"], want: true},
+		{name: "T.MarshalBinary() ([]byte, error)", pass: pass1, fn: decls1["T.MarshalBinary"], want: true},
+		{name: "T.MarshalJSON() ([]byte, error)", pass: pass1, fn: decls1["T.MarshalJSON"], want: true},
+		{name: "T.GetName() string", pass: pass1, fn: decls1["T.GetName"], want: false},
+		{name: "String without receiver", pass: pass1, fn: decls1["String"], want: false},
+		{name: "Error without receiver", pass: pass1, fn: decls1["Error"], want: false},
+		{name: "Bad1.String() int", pass: pass2, fn: decls2["Bad1.String"], want: false},
+		{name: "Bad1.Error() int", pass: pass2, fn: decls2["Bad1.Error"], want: false},
+		{name: "Bad1.GoString() int", pass: pass2, fn: decls2["Bad1.GoString"], want: false},
+		{name: "Bad1.MarshalText() (string, error)", pass: pass2, fn: decls2["Bad1.MarshalText"], want: false},
+		{name: "Bad1.MarshalBinary() (string, error)", pass: pass2, fn: decls2["Bad1.MarshalBinary"], want: false},
+		{name: "Bad1.MarshalJSON() ([]byte, string)", pass: pass2, fn: decls2["Bad1.MarshalJSON"], want: false},
+		{name: "Bad2.String(x int) string", pass: pass2, fn: decls2["Bad2.String"], want: false},
+		{name: "Bad2.Error() (string, error)", pass: pass2, fn: decls2["Bad2.Error"], want: false},
+		{name: "Bad2.MarshalText() []byte", pass: pass2, fn: decls2["Bad2.MarshalText"], want: false},
+		{name: "Bad3.Write(p ...byte) variadic", pass: pass2, fn: decls2["Bad3.Write"], want: false},
+		{name: "Bad3.Set(s ...string) variadic", pass: pass2, fn: decls2["Bad3.Set"], want: false},
+		{name: "Bad3.UnmarshalJSON(p ...byte) variadic", pass: pass2, fn: decls2["Bad3.UnmarshalJSON"], want: false},
+		{name: "nil pass", pass: nil, fn: decls1["T.String"], want: false},
+		{name: "nil FuncDecl", pass: pass1, fn: nil, want: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			fn := &ast.FuncDecl{
-				Name: ast.NewIdent(tt.fnName),
-				Type: tt.fnType,
-			}
-			if tt.hasRecv {
-				fn.Recv = &ast.FieldList{
-					List: []*ast.Field{{
-						Type: ast.NewIdent("T"),
-					}},
-				}
-			}
-			got := isInterfaceMethodReturn(fn)
-			if got != tt.want {
-				t.Errorf("isInterfaceMethodReturn(recv=%v, %q) = %v, want %v",
-					tt.hasRecv, tt.fnName, got, tt.want)
+			if got := isKnownInterfaceContractMethod(tt.pass, tt.fn); got != tt.want {
+				t.Errorf("isKnownInterfaceContractMethod() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+
+	if matchesInterfaceContractSignature("String", nil) {
+		t.Error("matchesInterfaceContractSignature(nil) = true, want false")
 	}
 }
 

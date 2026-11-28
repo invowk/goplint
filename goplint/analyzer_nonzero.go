@@ -77,7 +77,8 @@ func inspectNonZero(pass *analysis.Pass, cfg *ExceptionConfig, bl *BaselineConfi
 
 	// Phase 2: Check struct fields for nonzero types used as value fields.
 	for _, file := range pass.Files {
-		if isTestFile(pass, file.Pos()) {
+		filePath := pass.Fset.Position(file.Pos()).Filename
+		if isTestFile(pass, file.Pos()) || cfg.isExcludedPath(filePath) {
 			continue
 		}
 		for _, decl := range file.Decls {
@@ -88,6 +89,9 @@ func inspectNonZero(pass *analysis.Pass, cfg *ExceptionConfig, bl *BaselineConfi
 			for _, spec := range gd.Specs {
 				ts, ok := spec.(*ast.TypeSpec)
 				if !ok {
+					continue
+				}
+				if hasIgnoreDirective(gd.Doc, ts.Doc) || hasIgnoreDirective(nil, ts.Comment) {
 					continue
 				}
 				st, ok := ts.Type.(*ast.StructType)

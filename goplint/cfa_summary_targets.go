@@ -47,11 +47,11 @@ func targetMutationSummaryEffect(
 func writesThroughTarget(pass *analysis.Pass, expression ast.Expr, target castTarget) bool {
 	switch typed := stripParens(expression).(type) {
 	case *ast.StarExpr:
-		return target.matchesExpr(pass, typed.X)
+		return target.matchesExpr(pass, typed.X) || writesThroughTarget(pass, typed.X, target)
 	case *ast.SelectorExpr:
-		return target.matchesExpr(pass, typed.X)
+		return target.matchesExpr(pass, typed.X) || writesThroughTarget(pass, typed.X, target)
 	case *ast.IndexExpr:
-		return target.matchesExpr(pass, typed.X)
+		return target.matchesExpr(pass, typed.X) || writesThroughTarget(pass, typed.X, target)
 	default:
 		return false
 	}
@@ -189,7 +189,7 @@ func findFuncDeclForObject(pass *analysis.Pass, fnObj *types.Func) *ast.FuncDecl
 	if pass == nil || pass.TypesInfo == nil || fnObj == nil {
 		return nil
 	}
-	wantKey := objectKey(fnObj)
+	var wantKey string
 	for _, file := range pass.Files {
 		for _, decl := range file.Decls {
 			fnDecl, ok := decl.(*ast.FuncDecl)
@@ -203,10 +203,63 @@ func findFuncDeclForObject(pass *analysis.Pass, fnObj *types.Func) *ast.FuncDecl
 			if obj == fnObj {
 				return fnDecl
 			}
-			if wantKey != "" && objectKey(obj) == wantKey {
+		}
+	}
+	wantKey = objectKey(fnObj)
+	if wantKey == "" {
+		return nil
+	}
+	for _, file := range pass.Files {
+		for _, decl := range file.Decls {
+			fnDecl, ok := decl.(*ast.FuncDecl)
+			if !ok || fnDecl.Name == nil {
+				continue
+			}
+			obj := pass.TypesInfo.Defs[fnDecl.Name]
+			if obj != nil && objectKey(obj) == wantKey {
 				return fnDecl
 			}
 		}
+	}
+	return nil
+}
+
+func findFuncDeclForObjectWithSSA(pass *analysis.Pass, ssaRes *ssaResult, fnObj *types.Func) *ast.FuncDecl {
+	if pass == nil || pass.TypesInfo == nil || fnObj == nil {
+		return nil
+	}
+	if ssaRes == nil || ssaRes.pass != pass {
+		return findFuncDeclForObject(pass, fnObj)
+	}
+	ssaRes.funcDeclOnce.Do(func() {
+		byObj := make(map[*types.Func]*ast.FuncDecl)
+		byKey := make(map[string]*ast.FuncDecl)
+		for _, file := range pass.Files {
+			for _, decl := range file.Decls {
+				fnDecl, ok := decl.(*ast.FuncDecl)
+				if !ok || fnDecl.Name == nil {
+					continue
+				}
+				obj, ok := pass.TypesInfo.Defs[fnDecl.Name].(*types.Func)
+				if !ok || obj == nil {
+					continue
+				}
+				byObj[obj] = fnDecl
+				if key := objectKey(obj); key != "" {
+					if _, exists := byKey[key]; !exists {
+						byKey[key] = fnDecl
+					}
+				}
+			}
+		}
+		ssaRes.funcDeclByObj = byObj
+		ssaRes.funcDeclByKey = byKey
+	})
+	if decl, ok := ssaRes.funcDeclByObj[fnObj]; ok {
+		return decl
+	}
+	if wantKey := objectKey(fnObj); wantKey != "" {
+		return ssaRes.funcDeclByKey[wantKey]
 	}
 	return nil
 }

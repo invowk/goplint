@@ -20,8 +20,6 @@ import (
 	"strings"
 
 	"github.com/invowk/goplint/internal/mutationguard"
-	"github.com/invowk/goplint/internal/soundnessevidence"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 var errUnexpectedRootGuard = errors.New("unexpected root guard execution")
@@ -492,15 +490,9 @@ func guardDiagnostics(result commandResult) string {
 }
 
 func mutationGuardEnvironment() []string {
-	removed := map[string]bool{
-		"GOWORK":                           true,
-		soundnessevidence.EnvEvidenceDir:   true,
-		soundnessgate.EnvReportPath:        true,
-		soundnessgate.EnvSubgateReportPath: true,
-	}
 	environment := slices.DeleteFunc(slices.Clone(os.Environ()), func(entry string) bool {
 		name, _, _ := strings.Cut(entry, "=")
-		return removed[name]
+		return name == "GOWORK"
 	})
 	return append(environment, "GOWORK=off")
 }
@@ -527,7 +519,7 @@ func runGoTestCompile(workdir string) commandResult {
 		"./goplint",
 	)
 	command.Dir = workdir
-	command.Env = append(os.Environ(), "GOWORK=off")
+	command.Env = mutationGuardEnvironment()
 	command.WaitDelay = mutationProcessWaitDelay
 	output, runErr := command.CombinedOutput()
 	return commandResult{Output: string(output), Err: runErr, TimedOut: ctx.Err() != nil}

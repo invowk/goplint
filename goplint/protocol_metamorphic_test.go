@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/invowk/goplint/internal/protocoloracle"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 const protocolMetamorphicPrefix = `package probe
@@ -188,16 +187,11 @@ func TestProtocolOracleEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBoundsManifest() error: %v", err)
 	}
-	observations := make([]soundnessgate.ObservedMember, 0)
 	if err := protocoloracle.Enumerate(manifest, func(program protocoloracle.Program) error {
 		result := protocoloracle.Interpret(program, manifest.Blocking.MaxStates)
 		if len(result.ByIdentity) != len(program.Identities) {
 			return fmt.Errorf("program %s interpreted %d identities, want %d", program.CaseID, len(result.ByIdentity), len(program.Identities))
 		}
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "independent-cases",
-			MemberID:     program.CaseID,
-		})
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -205,12 +199,7 @@ func TestProtocolOracleEvidence(t *testing.T) {
 	relations := protocolMetamorphicCases()
 	for _, relation := range relations {
 		checkProtocolMetamorphicCase(t, relation)
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "metamorphic-relations",
-			MemberID:     relation.name,
-		})
 	}
-	emitSoundnessSubgateReport(t, observedPopulations(t, observations))
 }
 
 func evaluateMetamorphicCast(t testing.TB, source string) interprocOutcomeClass {

@@ -45,6 +45,9 @@ func exportPathDomainFacts(pass *analysis.Pass, gd *ast.GenDecl) {
 			continue
 		}
 		domain, ok := pathDomainDirective(gd.Doc, ts.Doc)
+		if !ok {
+			domain, ok = pathDomainDirective(nil, ts.Comment)
+		}
 		if !ok || domain == "" {
 			continue
 		}
@@ -62,7 +65,7 @@ func inspectPathDomainNativeFilepath(
 	cfg *ExceptionConfig,
 	bl *BaselineConfig,
 ) {
-	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) {
+	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) || hasIgnoreDirective(fn.Doc, nil) {
 		return
 	}
 	funcQualName := qualFuncName(pass, fn)
@@ -76,6 +79,9 @@ func inspectPathDomainNativeFilepath(
 		case *ast.AssignStmt:
 			recordPathDomainAssignments(pass, node, pathVars)
 		case *ast.CallExpr:
+			if hasIgnoreAtPos(pass, node.Pos()) {
+				return true
+			}
 			filepathFunc := pathDomainNativeFilepathFunc(pass, node)
 			if filepathFunc == "" {
 				return true

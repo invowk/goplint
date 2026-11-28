@@ -34,8 +34,8 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Run module test suite
-        run: make check-goplint-module-tests
+      - name: Run module test suite with race detector
+        run: make test-race
 
   windows-cross-build:
     name: Windows cross-build

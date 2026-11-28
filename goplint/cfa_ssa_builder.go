@@ -48,6 +48,7 @@ func (a ssaAvailability) pathOutcomeReason() pathOutcomeReason {
 // always returned, including when SSA is unavailable, so protocol adapters can
 // preserve the exact failure class instead of treating every absence as nil.
 type ssaResult struct {
+	pass               *analysis.Pass
 	Pkg                *ssa.Package
 	Availability       ssaAvailability
 	functionResolver   func(*types.Func) *ssa.Function
@@ -61,6 +62,17 @@ type ssaResult struct {
 	callEventIndex     protocolCallEventIndex
 	validationOnce     sync.Once
 	validationBase     protocolValidationProgram
+	funcDeclOnce       sync.Once
+	funcDeclByObj      map[*types.Func]*ast.FuncDecl
+	funcDeclByKey      map[string]*ast.FuncDecl //plint:ignore -- internal cache
+	mayReturnOnce      sync.Once
+	mayReturn          map[string]bool //plint:ignore -- internal cache
+	astCallOnce        sync.Once
+	astCallByLparen    map[token.Pos]*ast.CallExpr
+	ssaCallOnce        sync.Once
+	ssaCallByPos       map[token.Pos]*ssa.CallCommon
+	parentMapMu        sync.Mutex
+	parentMapByFile    map[*ast.File]map[ast.Node]ast.Node
 	valueIndexMu       sync.RWMutex
 	valueIndex         cfgSSAValueIndex
 	valueIndexReady    bool
@@ -133,16 +145,22 @@ type ssaFunctionResolution struct {
 // the framework running SSA building for every transitive import.
 func buildSSAForPass(pass *analysis.Pass) (res *ssaResult) {
 	if pass == nil || pass.Pkg == nil || len(pass.Files) == 0 || !pass.Pkg.Complete() {
-		return &ssaResult{Availability: ssaAvailability{Status: ssaAvailabilityIncompleteDependencies}}
+		return &ssaResult{
+			pass:         pass,
+			Availability: ssaAvailability{Status: ssaAvailabilityIncompleteDependencies},
+		}
 	}
 
 	// Recover from SSA build panics (unsatisfied imports, etc.).
 	defer func() {
 		if r := recover(); r != nil {
-			res = &ssaResult{Availability: ssaAvailability{
-				Status: ssaAvailabilityBuildFailure,
-				Detail: fmt.Sprintf("%T", r),
-			}}
+			res = &ssaResult{
+				pass: pass,
+				Availability: ssaAvailability{
+					Status: ssaAvailabilityBuildFailure,
+					Detail: fmt.Sprintf("%T", r),
+				},
+			}
 		}
 	}()
 
@@ -167,6 +185,7 @@ func buildSSAForPass(pass *analysis.Pass) (res *ssaResult) {
 	ssaPkg.Build()
 
 	return &ssaResult{
+		pass:          pass,
 		Pkg:           ssaPkg,
 		Availability:  ssaAvailability{Status: ssaAvailabilityReady},
 		functionSeeds: protocolFunctionSeeds(pass, prog),
@@ -271,6 +290,17 @@ func unsupportedSSAInstruction(instruction ssa.Instruction) ssaAvailability {
 		detail = fmt.Sprintf("%T", instruction)
 	}
 	return ssaAvailability{Status: ssaAvailabilityUnsupportedInstruction, Detail: detail}
+}
+
+func (r *ssaResult) matchesPass(pass *analysis.Pass) bool {
+	if r == nil || pass == nil {
+		return false
+	}
+	if r.pass == pass {
+		return true
+	}
+	// Preserve injected fail-closed mock results (which leave pass == nil).
+	return r.pass == nil && !r.Availability.ready()
 }
 
 // ssaFuncForTypesFunc resolves a *types.Func to its *ssa.Function in the

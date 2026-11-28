@@ -63,14 +63,16 @@ type closureVarCall struct {
 }
 
 type closureBindingEvent struct {
-	pos token.Pos
-	lit *ast.FuncLit
+	pos         token.Pos
+	lit         *ast.FuncLit
+	branchScope []ast.Node
 }
 
 type validateMethodValueBindingEvent struct {
 	pos          token.Pos
 	receiver     ast.Expr
 	isMethodExpr bool
+	branchScope  []ast.Node
 }
 
 type methodValueValidateCall struct {
@@ -100,8 +102,8 @@ func collectCFACasts(
 	var methodValueCalls []methodValueValidateCall
 	castIndex := 0
 	closureIndex := 0
-	closureVarBindings := collectClosureVarBindingEvents(pass, body)
-	validateMethodBindings := collectValidateMethodValueBindingEvents(pass, body)
+	closureVarBindings := collectClosureVarBindingEventsWithParentMap(pass, body, parentMap)
+	validateMethodBindings := collectValidateMethodValueBindingEventsWithParentMap(pass, body, parentMap)
 	analyzedClosures := make(map[*ast.FuncLit]bool)
 
 	analyzeClosure := func(lit *ast.FuncLit) {
@@ -131,7 +133,7 @@ func collectCFACasts(
 				kind: kind,
 			})
 		}
-		if receiver, ok := validateMethodReceiverForCall(pass, call, validateMethodBindings); ok {
+		if receiver, ok := validateMethodReceiverForCall(pass, call, validateMethodBindings, parentMap); ok {
 			methodValueCalls = append(methodValueCalls, methodValueValidateCall{
 				call:     call,
 				receiver: receiver,
@@ -208,6 +210,14 @@ func collectCFACasts(
 }
 
 func collectClosureVarBindingEvents(pass *analysis.Pass, body *ast.BlockStmt) map[string][]closureBindingEvent {
+	return collectClosureVarBindingEventsWithParentMap(pass, body, buildParentMap(body))
+}
+
+func collectClosureVarBindingEventsWithParentMap(
+	pass *analysis.Pass,
+	body *ast.BlockStmt,
+	parentMap map[ast.Node]ast.Node,
+) map[string][]closureBindingEvent {
 	if pass == nil || pass.TypesInfo == nil || body == nil {
 		return nil
 	}
@@ -224,12 +234,13 @@ func collectClosureVarBindingEvents(pass *analysis.Pass, body *ast.BlockStmt) ma
 		if _, isVar := obj.(*types.Var); !isVar {
 			return "", closureBindingEvent{}, false
 		}
+		rhsScope := bindingBranchScope(rhs, parentMap)
 		lit, ok := exprFuncLit(rhs)
 		if !ok {
 			if rhsIdent, rhsOK := stripParens(rhs).(*ast.Ident); rhsOK {
 				rhsObj := objectForIdent(pass, rhsIdent)
 				if rhsObj != nil {
-					if matched, aliasOK := latestClosureBindingBefore(bindings[objectKeyAt(pass, rhsObj)], atPos); aliasOK {
+					if matched, aliasOK := latestClosureBindingBefore(bindings[objectKeyAt(pass, rhsObj)], atPos, rhsScope); aliasOK {
 						lit = matched
 						ok = true
 					}
@@ -237,7 +248,10 @@ func collectClosureVarBindingEvents(pass *analysis.Pass, body *ast.BlockStmt) ma
 			}
 		}
 		key := objectKeyAt(pass, obj)
-		event := closureBindingEvent{pos: atPos}
+		event := closureBindingEvent{
+			pos:         atPos,
+			branchScope: bindingBranchScope(lhs, parentMap),
+		}
 		if ok {
 			event.lit = lit
 		}
@@ -253,6 +267,9 @@ func collectClosureVarBindingEvents(pass *analysis.Pass, body *ast.BlockStmt) ma
 		event closureBindingEvent
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
+		if _, isLit := n.(*ast.FuncLit); isLit && n != body {
+			return false
+		}
 		switch node := n.(type) {
 		case *ast.AssignStmt:
 			pending := make([]pendingClosureBinding, 0, len(node.Rhs))
@@ -295,10 +312,17 @@ func collectClosureVarBindingEvents(pass *analysis.Pass, body *ast.BlockStmt) ma
 	return bindings
 }
 
-func latestClosureBindingBefore(events []closureBindingEvent, atPos token.Pos) (*ast.FuncLit, bool) {
+func latestClosureBindingBefore(
+	events []closureBindingEvent,
+	atPos token.Pos,
+	callScope []ast.Node,
+) (*ast.FuncLit, bool) {
 	for _, event := range slices.Backward(events) {
 		if event.pos > atPos {
 			continue
+		}
+		if !bindingVisibleAtCall(event.branchScope, callScope) {
+			return nil, false
 		}
 		if event.lit == nil {
 			return nil, false
@@ -308,7 +332,18 @@ func latestClosureBindingBefore(events []closureBindingEvent, atPos token.Pos) (
 	return nil, false
 }
 
-func collectValidateMethodValueBindingEvents(pass *analysis.Pass, body *ast.BlockStmt) map[string][]validateMethodValueBindingEvent {
+func collectValidateMethodValueBindingEvents(
+	pass *analysis.Pass,
+	body *ast.BlockStmt,
+) map[string][]validateMethodValueBindingEvent {
+	return collectValidateMethodValueBindingEventsWithParentMap(pass, body, buildParentMap(body))
+}
+
+func collectValidateMethodValueBindingEventsWithParentMap(
+	pass *analysis.Pass,
+	body *ast.BlockStmt,
+	parentMap map[ast.Node]ast.Node,
+) map[string][]validateMethodValueBindingEvent {
 	if pass == nil || pass.TypesInfo == nil || body == nil {
 		return nil
 	}
@@ -335,11 +370,12 @@ func collectValidateMethodValueBindingEvents(pass *analysis.Pass, body *ast.Bloc
 		if lhsKey == "" {
 			return "", validateMethodValueBindingEvent{}, false
 		}
+		rhsScope := bindingBranchScope(rhs, parentMap)
 		receiver, isMethodExpr, ok := validateMethodReceiverFromExpr(pass, rhs)
 		if !ok {
 			rhsKey := targetKeyForExpr(pass, stripParens(rhs))
 			if rhsKey != "" {
-				if matched, aliasOK := latestValidateMethodBindingBefore(bindings[rhsKey], atPos); aliasOK {
+				if matched, aliasOK := latestValidateMethodBindingBefore(bindings[rhsKey], atPos, rhsScope); aliasOK {
 					receiver = matched.receiver
 					isMethodExpr = matched.isMethodExpr
 					ok = true
@@ -347,7 +383,10 @@ func collectValidateMethodValueBindingEvents(pass *analysis.Pass, body *ast.Bloc
 			}
 		}
 
-		event := validateMethodValueBindingEvent{pos: atPos}
+		event := validateMethodValueBindingEvent{
+			pos:         atPos,
+			branchScope: bindingBranchScope(lhs, parentMap),
+		}
 		if ok {
 			event.receiver = receiver
 			event.isMethodExpr = isMethodExpr
@@ -364,6 +403,9 @@ func collectValidateMethodValueBindingEvents(pass *analysis.Pass, body *ast.Bloc
 		event validateMethodValueBindingEvent
 	}
 	ast.Inspect(body, func(n ast.Node) bool {
+		if _, isLit := n.(*ast.FuncLit); isLit && n != body {
+			return false
+		}
 		switch node := n.(type) {
 		case *ast.AssignStmt:
 			pending := make([]pendingMethodValueBinding, 0, len(node.Rhs))
@@ -408,10 +450,17 @@ func collectValidateMethodValueBindingEvents(pass *analysis.Pass, body *ast.Bloc
 	return bindings
 }
 
-func latestValidateMethodBindingBefore(events []validateMethodValueBindingEvent, atPos token.Pos) (validateMethodValueBindingEvent, bool) {
+func latestValidateMethodBindingBefore(
+	events []validateMethodValueBindingEvent,
+	atPos token.Pos,
+	callScope []ast.Node,
+) (validateMethodValueBindingEvent, bool) {
 	for _, event := range slices.Backward(events) {
 		if event.pos > atPos {
 			continue
+		}
+		if !bindingVisibleAtCall(event.branchScope, callScope) {
+			return validateMethodValueBindingEvent{}, false
 		}
 		if event.receiver == nil {
 			return validateMethodValueBindingEvent{}, false
@@ -419,6 +468,50 @@ func latestValidateMethodBindingBefore(events []validateMethodValueBindingEvent,
 		return event, true
 	}
 	return validateMethodValueBindingEvent{}, false
+}
+
+func bindingBranchScope(node ast.Node, parentMap map[ast.Node]ast.Node) []ast.Node {
+	if node == nil || len(parentMap) == 0 {
+		return nil
+	}
+	var chain []ast.Node
+	for current := node; current != nil; {
+		parent := parentMap[current]
+		if parent == nil {
+			break
+		}
+		if _, isLit := parent.(*ast.FuncLit); isLit {
+			break
+		}
+		switch p := parent.(type) {
+		case *ast.IfStmt:
+			if current == p.Body || current == p.Else {
+				chain = append(chain, current)
+			}
+		case *ast.ForStmt:
+			if current == p.Body {
+				chain = append(chain, current)
+			}
+		case *ast.RangeStmt:
+			if current == p.Body {
+				chain = append(chain, current)
+			}
+		case *ast.CaseClause:
+			chain = append(chain, p)
+		case *ast.CommClause:
+			chain = append(chain, p)
+		}
+		current = parent
+	}
+	slices.Reverse(chain)
+	return chain
+}
+
+func bindingVisibleAtCall(eventScope, callScope []ast.Node) bool {
+	if len(eventScope) > len(callScope) {
+		return false
+	}
+	return slices.Equal(eventScope, callScope[:len(eventScope)])
 }
 
 func validateMethodReceiverFromExpr(pass *analysis.Pass, expr ast.Expr) (receiver ast.Expr, isMethodExpr bool, ok bool) {
@@ -455,9 +548,14 @@ func validateMethodReceiverForCall(
 	pass *analysis.Pass,
 	call *ast.CallExpr,
 	bindings map[string][]validateMethodValueBindingEvent,
+	parentMaps ...map[ast.Node]ast.Node,
 ) (ast.Expr, bool) {
 	if pass == nil || pass.TypesInfo == nil || call == nil || len(bindings) == 0 {
 		return nil, false
+	}
+	var parentMap map[ast.Node]ast.Node
+	if len(parentMaps) > 0 {
+		parentMap = parentMaps[0]
 	}
 	funExpr := stripParens(call.Fun)
 	var key string
@@ -473,7 +571,7 @@ func validateMethodReceiverForCall(
 		return nil, false
 	}
 	events := bindings[key]
-	matched, ok := latestValidateMethodBindingBefore(events, call.Pos())
+	matched, ok := latestValidateMethodBindingBefore(events, call.Pos(), bindingBranchScope(call, parentMap))
 	if !ok {
 		return nil, false
 	}
@@ -490,7 +588,8 @@ func collectMethodValueValidateCalls(pass *analysis.Pass, body *ast.BlockStmt) m
 	if pass == nil || pass.TypesInfo == nil || body == nil {
 		return nil
 	}
-	bindings := collectValidateMethodValueBindingEvents(pass, body)
+	parentMap := buildParentMap(body)
+	bindings := collectValidateMethodValueBindingEventsWithParentMap(pass, body, parentMap)
 	if len(bindings) == 0 {
 		return nil
 	}
@@ -500,7 +599,7 @@ func collectMethodValueValidateCalls(pass *analysis.Pass, body *ast.BlockStmt) m
 		if !ok {
 			return true
 		}
-		receiver, ok := validateMethodReceiverForCall(pass, call, bindings)
+		receiver, ok := validateMethodReceiverForCall(pass, call, bindings, parentMap)
 		if !ok {
 			return true
 		}
@@ -547,9 +646,13 @@ func executableClosureVarCall(
 	}
 
 	var matched *ast.FuncLit
+	callScope := bindingBranchScope(call, parentMap)
 	for _, event := range slices.Backward(events) {
 		if event.pos > call.Pos() {
 			continue
+		}
+		if !bindingVisibleAtCall(event.branchScope, callScope) {
+			return nil, closureInvocationDirect, false
 		}
 		matched = event.lit
 		break

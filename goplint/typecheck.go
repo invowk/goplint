@@ -45,10 +45,26 @@ func isPrimitive(t types.Type) bool {
 }
 
 func isPrimitiveTypeParam(tp *types.TypeParam) bool {
-	if tp == nil {
+	if tp == nil || hasValidateMethod(tp) {
 		return false
 	}
 	return primitiveConstraintType(tp.Constraint())
+}
+
+// unwrapNamedType resolves type aliases (and optionally a single pointer
+// indirection) before extracting the underlying *types.Named type.
+func unwrapNamedType(t types.Type, derefPtr bool) *types.Named {
+	if t == nil {
+		return nil
+	}
+	t = types.Unalias(t)
+	if derefPtr {
+		if ptr, ok := t.(*types.Pointer); ok {
+			t = types.Unalias(ptr.Elem())
+		}
+	}
+	named, _ := t.(*types.Named)
+	return named
 }
 
 type primitiveConstraintClass uint8
@@ -218,17 +234,15 @@ func resolveReturnTypeName(pass *analysis.Pass, results *ast.FieldList) string {
 			continue
 		}
 
-		// Dereference pointer: *Config → Config.
-		if ptr, ok := resolved.(*types.Pointer); ok {
-			resolved = ptr.Elem()
+		if named := unwrapNamedType(resolved, true); named != nil {
+			return named.Obj().Name()
 		}
 
-		// Resolve aliases.
+		// Dereference pointer after alias expansion for non-named types so
+		// the diagnostic displays the dereferenced non-named type.
 		resolved = types.Unalias(resolved)
-
-		// Extract name from named types.
-		if named, ok := resolved.(*types.Named); ok {
-			return named.Obj().Name()
+		if ptr, ok := resolved.(*types.Pointer); ok {
+			resolved = types.Unalias(ptr.Elem())
 		}
 
 		// Bare primitive or other non-named type — return the type string
@@ -256,11 +270,7 @@ func returnsInterface(pass *analysis.Pass, results *ast.FieldList) bool {
 		if isErrorType(resolved) {
 			continue
 		}
-		if ptr, ok := resolved.(*types.Pointer); ok {
-			resolved = ptr.Elem()
-		}
-		resolved = types.Unalias(resolved)
-		if named, ok := resolved.(*types.Named); ok {
+		if named := unwrapNamedType(resolved, true); named != nil {
 			_, isIface := named.Underlying().(*types.Interface)
 			return isIface
 		}
@@ -275,16 +285,23 @@ func returnsInterface(pass *analysis.Pass, results *ast.FieldList) bool {
 // enforce validation contracts.
 func buildValidatableStructs(pass *analysis.Pass) map[string]bool {
 	result := make(map[string]bool)
+	if pass == nil || pass.TypesInfo == nil {
+		return result
+	}
 	for _, obj := range pass.TypesInfo.Defs {
-		if obj == nil {
+		tn, ok := obj.(*types.TypeName)
+		if !ok || tn.IsAlias() {
 			continue
 		}
-		named, ok := obj.Type().(*types.Named)
-		if !ok {
+		if pass.Pkg != nil && tn.Pkg() != pass.Pkg {
+			continue
+		}
+		named := unwrapNamedType(tn.Type(), false)
+		if named == nil {
 			continue
 		}
 		if hasValidateMethod(named) {
-			result[obj.Name()] = true
+			result[tn.Name()] = true
 		}
 	}
 	return result
@@ -307,33 +324,24 @@ func isErrorType(t types.Type) bool {
 // problem. Returns ("", false) for non-map types or maps with no primitive
 // parts.
 func primitiveMapDetail(t types.Type) (string, bool) {
-	m, ok := types.Unalias(t).(*types.Map)
-	if !ok {
+	return primitiveMapDetailWithSkip(t, nil)
+}
+
+func primitiveMapPartDetail(t types.Type, cfg *ExceptionConfig) (name string, reportable bool) {
+	if !isPrimitive(t) {
 		return "", false
 	}
-
-	keyPrim := isPrimitive(m.Key())
-	valPrim := isPrimitive(m.Elem())
-
-	if !keyPrim && !valPrim {
-		return "", false
-	}
-
-	switch {
-	case keyPrim && valPrim:
-		// Both parts are primitive — if same type, use singular form.
-		keyName := primitiveTypeName(m.Key())
-		valName := primitiveTypeName(m.Elem())
-		if keyName == valName {
-			return keyName + " (in map key and value)", true
+	if _, isNestedMap := types.Unalias(t).(*types.Map); isNestedMap {
+		if _, nestedOK := primitiveMapDetailWithSkip(t, cfg); !nestedOK {
+			return "", false
 		}
-		// Different primitives — report both types so neither is lost.
-		return keyName + " (in map key), " + valName + " (in map value)", true
-	case keyPrim:
-		return primitiveTypeName(m.Key()) + " (in map key)", true
-	default:
-		return primitiveTypeName(m.Elem()) + " (in map value)", true
+		return primitiveTypeName(t), true
 	}
+	typeName := primitiveTypeName(t)
+	if cfg != nil && cfg.isSkippedType(typeName) {
+		return "", false
+	}
+	return typeName, true
 }
 
 func primitiveMapDetailWithSkip(t types.Type, cfg *ExceptionConfig) (string, bool) {
@@ -342,18 +350,8 @@ func primitiveMapDetailWithSkip(t types.Type, cfg *ExceptionConfig) (string, boo
 		return "", false
 	}
 
-	keyPrim := isPrimitive(m.Key())
-	valPrim := isPrimitive(m.Elem())
-	if !keyPrim && !valPrim {
-		return "", false
-	}
-
-	keyName := primitiveTypeName(m.Key())
-	valName := primitiveTypeName(m.Elem())
-	keySkipped := cfg != nil && cfg.isSkippedType(keyName)
-	valSkipped := cfg != nil && cfg.isSkippedType(valName)
-	keyReport := keyPrim && !keySkipped
-	valReport := valPrim && !valSkipped
+	keyName, keyReport := primitiveMapPartDetail(m.Key(), cfg)
+	valName, valReport := primitiveMapPartDetail(m.Elem(), cfg)
 
 	switch {
 	case keyReport && valReport:
@@ -407,9 +405,9 @@ func hasValidatableElements(t types.Type) bool {
 // This detects the functional options pattern: type XxxOption func(*Xxx).
 // Returns the target struct name and true if the pattern matches.
 func isOptionFuncType(t types.Type) (targetStructName string, ok bool) {
-	// Must be a named type (type XxxOption func(*Xxx)).
-	named, isNamed := t.(*types.Named)
-	if !isNamed {
+	// Must be a named type (or alias to one): type XxxOption func(*Xxx).
+	named := unwrapNamedType(t, false)
+	if named == nil {
 		return "", false
 	}
 
@@ -424,16 +422,15 @@ func isOptionFuncType(t types.Type) (targetStructName string, ok bool) {
 		return "", false
 	}
 
-	// The parameter must be a pointer to a named struct.
-	param := sig.Params().At(0).Type()
+	// The parameter must be a pointer (resolving pointer aliases) to a named struct.
+	param := types.Unalias(sig.Params().At(0).Type())
 	ptr, isPtr := param.(*types.Pointer)
 	if !isPtr {
 		return "", false
 	}
 
-	elem := types.Unalias(ptr.Elem())
-	target, isTarget := elem.(*types.Named)
-	if !isTarget {
+	target := unwrapNamedType(ptr.Elem(), false)
+	if target == nil {
 		return "", false
 	}
 

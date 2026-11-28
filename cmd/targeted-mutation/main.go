@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -14,15 +13,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/invowk/goplint/internal/mutationguard"
-	"github.com/invowk/goplint/internal/soundnessevidence"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
+
+type executionStage string
 
 const (
 	mutationManifestFormatVersion = 2
@@ -30,6 +31,14 @@ const (
 	mutationResultFormatVersion   = 2
 	mutationGuardTimeout          = 2 * time.Minute
 	mutationProcessWaitDelay      = 10 * time.Second
+
+	stageSourceExtraction  executionStage = "source-extraction"
+	stageIdentity          executionStage = "identity"
+	stageGraphConstruction executionStage = "graph-construction"
+	stagePropagation       executionStage = "propagation"
+	stageRefinement        executionStage = "refinement"
+	stageAggregation       executionStage = "aggregation"
+	stageReporting         executionStage = "reporting"
 )
 
 var mutationCategories = []string{
@@ -43,14 +52,14 @@ var mutationCategories = []string{
 	"use-before-validate-same-block",
 }
 
-var mutationExecutionStages = []soundnessevidence.ExecutionStage{
-	soundnessevidence.StageSourceExtraction,
-	soundnessevidence.StageIdentity,
-	soundnessevidence.StageGraphConstruction,
-	soundnessevidence.StagePropagation,
-	soundnessevidence.StageRefinement,
-	soundnessevidence.StageAggregation,
-	soundnessevidence.StageReporting,
+var mutationExecutionStages = []executionStage{
+	stageSourceExtraction,
+	stageIdentity,
+	stageGraphConstruction,
+	stagePropagation,
+	stageRefinement,
+	stageAggregation,
+	stageReporting,
 }
 
 type mutationManifest struct {
@@ -67,16 +76,16 @@ type mutationPolicy struct {
 }
 
 type targetedMutation struct {
-	ID            string                             `json:"id"`
-	Concern       string                             `json:"concern"`
-	ChangedStages []soundnessevidence.ExecutionStage `json:"changed_stages"`
-	File          string                             `json:"file"`
-	Before        string                             `json:"before"`
-	BeforeSHA256  string                             `json:"before_sha256"`
-	After         string                             `json:"after"`
-	AfterSHA256   string                             `json:"after_sha256"`
-	Guard         mutationGuard                      `json:"guard"`
-	Categories    []string                           `json:"categories,omitempty"`
+	ID            string           `json:"id"`
+	Concern       string           `json:"concern"`
+	ChangedStages []executionStage `json:"changed_stages"`
+	File          string           `json:"file"`
+	Before        string           `json:"before"`
+	BeforeSHA256  string           `json:"before_sha256"`
+	After         string           `json:"after"`
+	AfterSHA256   string           `json:"after_sha256"`
+	Guard         mutationGuard    `json:"guard"`
+	Categories    []string         `json:"categories,omitempty"`
 }
 
 type mutationGuard struct {
@@ -204,16 +213,21 @@ type guardClassification struct {
 	Records    []guardMismatchRecord
 }
 
+func defaultMutationWorkers() int {
+	return min(8, max(1, goruntime.GOMAXPROCS(0)))
+}
+
 func main() {
 	profilePath := flag.String("profile", "testdata/mutation/profiles/blocking-v2.json", "targeted mutation profile")
+	workers := flag.Int("workers", defaultMutationWorkers(), "parallel mutant worker count")
 	flag.Parse()
-	if err := run(*profilePath); err != nil {
+	if err := runWithWorkers(*profilePath, *workers); err != nil {
 		fmt.Fprintln(os.Stderr, "targeted mutation gate:", err)
 		os.Exit(1)
 	}
 }
 
-func run(profilePath string) error {
+func runWithWorkers(profilePath string, workers int) error {
 	moduleRoot, err := findModuleRoot()
 	if err != nil {
 		return fmt.Errorf("find targeted mutation module root: %w", err)
@@ -234,11 +248,24 @@ func run(profilePath string) error {
 	if err != nil {
 		return err
 	}
-	results := make([]mutationResult, 0, len(mutations))
+	results := make([]mutationResult, len(mutations))
+	workerCount := min(len(mutations), max(1, workers))
+	jobs := make(chan int, len(mutations))
+	for index := range mutations {
+		jobs <- index
+	}
+	close(jobs)
+	var wg sync.WaitGroup
+	for range workerCount {
+		wg.Go(func() {
+			for index := range jobs {
+				results[index] = executeMutation(moduleRoot, mutations[index], profile.Count)
+			}
+		})
+	}
+	wg.Wait()
 	failed := false
-	for _, mutation := range mutations {
-		result := executeMutation(moduleRoot, mutation, profile.Count)
-		results = append(results, result)
+	for _, result := range results {
 		if result.Status != mutationStatusKilled {
 			failed = true
 		}
@@ -257,27 +284,6 @@ func run(profilePath string) error {
 	fmt.Println(string(encoded))
 	if failed {
 		return errors.New("one or more targeted soundness mutants survived or were invalid")
-	}
-	if err := emitMutationEvidence(mutations, results); err != nil {
-		return err
-	}
-	observations := make([]soundnessgate.ObservedMember, 0, 6*len(mutations))
-	for _, mutation := range mutations {
-		observations = append(observations,
-			soundnessgate.ObservedMember{PopulationID: "causal-mutants", MemberID: mutation.ID},
-			soundnessgate.ObservedMember{PopulationID: "clean-controls", MemberID: mutation.ID + ":pre"},
-			soundnessgate.ObservedMember{PopulationID: "clean-controls", MemberID: mutation.ID + ":post"},
-			soundnessgate.ObservedMember{PopulationID: "intended-mismatches", MemberID: mutation.ID},
-			soundnessgate.ObservedMember{PopulationID: "restorations", MemberID: mutation.ID},
-			soundnessgate.ObservedMember{PopulationID: "selected-guards", MemberID: mutation.ID},
-		)
-	}
-	populations, populationErr := soundnessgate.PopulationsFromObservedMembers(observations)
-	if populationErr != nil {
-		return fmt.Errorf("derive targeted mutation populations: %w", populationErr)
-	}
-	if _, err := soundnessgate.EmitReportFromEnvironment(context.Background(), populations); err != nil {
-		return fmt.Errorf("emit targeted mutation report: %w", err)
 	}
 	return nil
 }
@@ -348,7 +354,7 @@ func validateProfile(profile mutationProfile, manifest mutationManifest) ([]targ
 		mutations = append(mutations, mutation)
 	}
 	categoryCounts := make(map[string]int, len(mutationCategories))
-	categoryStages := make(map[string]map[soundnessevidence.ExecutionStage]bool, len(mutationCategories))
+	categoryStages := make(map[string]map[executionStage]bool, len(mutationCategories))
 	for _, mutation := range mutations {
 		if len(mutation.Categories) == 0 {
 			return nil, fmt.Errorf("mutation %q has no protocol categories", mutation.ID)
@@ -366,7 +372,7 @@ func validateProfile(profile mutationProfile, manifest mutationManifest) ([]targ
 			previousCategory = category
 			categoryCounts[category]++
 			if categoryStages[category] == nil {
-				categoryStages[category] = make(map[soundnessevidence.ExecutionStage]bool)
+				categoryStages[category] = make(map[executionStage]bool)
 			}
 			for _, stage := range mutation.ChangedStages {
 				categoryStages[category][stage] = true
@@ -386,7 +392,7 @@ func validateProfile(profile mutationProfile, manifest mutationManifest) ([]targ
 	return mutations, nil
 }
 
-func validateChangedStages(mutationID string, stages []soundnessevidence.ExecutionStage) error {
+func validateChangedStages(mutationID string, stages []executionStage) error {
 	if len(stages) == 0 {
 		return fmt.Errorf("mutation %q changed_stages is empty", mutationID)
 	}
@@ -450,105 +456,6 @@ func validateMutationGuard(mutationID string, guard mutationGuard) error {
 	return nil
 }
 
-func emitMutationEvidence(mutations []targetedMutation, results []mutationResult) error {
-	casesByCategory, err := mutationEvidenceCases(mutations, results)
-	if err != nil {
-		return err
-	}
-	for _, category := range mutationCategories {
-		cases := casesByCategory[category]
-		if len(cases) == 0 {
-			return fmt.Errorf("protocol category %q has no causal mutation case", category)
-		}
-		observation, err := soundnessevidence.ObservationFromCases(
-			category+".mutation",
-			"targeted-mutation",
-			"cmd/targeted-mutation/"+category,
-			cases,
-		)
-		if err != nil {
-			return fmt.Errorf("build targeted mutation observation %s: %w", category, err)
-		}
-		if _, err := soundnessevidence.EmitObservationFromEnvironment(context.Background(), observation); err != nil {
-			return fmt.Errorf("emit targeted mutation observation %s: %w", category, err)
-		}
-	}
-	return nil
-}
-
-func mutationEvidenceCases(
-	mutations []targetedMutation,
-	results []mutationResult,
-) (map[string][]soundnessevidence.SemanticCase, error) {
-	featureByCategory := map[string]string{
-		"missing-constructor-validate":              "constructor-validation",
-		"missing-constructor-validate-inconclusive": "constructor-validation",
-		"unvalidated-boundary-request":              "boundary-request-validation",
-		"unvalidated-cast":                          "cast-validation",
-		"unvalidated-cast-inconclusive":             "cast-validation",
-		"use-before-validate-cross-block":           "use-before-validation",
-		"use-before-validate-inconclusive":          "use-before-validation",
-		"use-before-validate-same-block":            "use-before-validation",
-	}
-	properties := []string{
-		"clean-control-passed",
-		"declared-guard-selected",
-		"exact-anchor-selected",
-		"exact-transformation-applied",
-		"intended-mismatch-observed",
-		"mismatch-repeatable",
-		"mutant-compiled",
-		"post-control-passed",
-		"source-restored",
-	}
-	resultByID := make(map[string]mutationResult, len(results))
-	for _, result := range results {
-		if _, exists := resultByID[result.ID]; exists {
-			return nil, fmt.Errorf("duplicate targeted mutation result %q", result.ID)
-		}
-		resultByID[result.ID] = result
-	}
-	if len(resultByID) != len(mutations) {
-		return nil, fmt.Errorf("targeted mutation result count = %d, want %d", len(resultByID), len(mutations))
-	}
-	casesByCategory := make(map[string][]soundnessevidence.SemanticCase, len(featureByCategory))
-	for _, mutation := range mutations {
-		result, exists := resultByID[mutation.ID]
-		if !exists || result.Status != mutationStatusKilled || len(result.GuardMismatches) == 0 {
-			return nil, fmt.Errorf("targeted mutation %q lacks a causal killed result", mutation.ID)
-		}
-		for _, category := range mutation.Categories {
-			feature, exists := featureByCategory[category]
-			if !exists {
-				return nil, fmt.Errorf("targeted mutation %q has unknown evidence category %q", mutation.ID, category)
-			}
-			dimensions := []string{feature, "guards", "mutants"}
-			sort.Strings(dimensions)
-			casesByCategory[category] = append(casesByCategory[category], soundnessevidence.SemanticCase{
-				ID:        mutation.ID,
-				Category:  category,
-				Layer:     soundnessevidence.LayerMutation,
-				FeatureID: feature,
-				Boundary:  soundnessevidence.BoundaryMutationRunner,
-				ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-					soundnessevidence.BoundaryMutationRunner,
-				),
-				Outcome:    soundnessevidence.OutcomeMutantKilled,
-				Stages:     slices.Clone(mutation.ChangedStages),
-				Properties: slices.Clone(properties),
-				Dimensions: dimensions,
-			})
-		}
-	}
-	for category, cases := range casesByCategory {
-		slices.SortFunc(cases, func(left, right soundnessevidence.SemanticCase) int {
-			return strings.Compare(left.ID, right.ID)
-		})
-		casesByCategory[category] = cases
-	}
-	return casesByCategory, nil
-}
-
 func mutationSourceDigests(moduleRoot string, mutations []targetedMutation) (map[string][sha256.Size]byte, error) {
 	digests := make(map[string][sha256.Size]byte)
 	for _, mutation := range mutations {
@@ -589,7 +496,7 @@ func copyModule(sourceRoot, targetRoot string) error {
 		if relative == "." {
 			return nil
 		}
-		if slices.Contains([]string{"artifacts", ".git"}, entry.Name()) && entry.IsDir() {
+		if slices.Contains([]string{"artifacts", "bin", ".git"}, entry.Name()) && entry.IsDir() {
 			return filepath.SkipDir
 		}
 		destination := filepath.Join(targetRoot, relative)

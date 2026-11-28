@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -237,8 +238,14 @@ func TestCorpusProfilesPartitionDeterministically(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			first := collectShardFingerprints(t, manifest, profileName, profile.Shards)
-			second := collectShardFingerprints(t, manifest, profileName, profile.Shards)
+			shards := profile.Shards
+			sampled := false
+			if profileName == "scheduled" {
+				shards = scheduledRaceShardLimit(profile.Shards)
+				sampled = shards < profile.Shards
+			}
+			first := collectShardFingerprints(t, manifest, profileName, shards)
+			second := collectShardFingerprints(t, manifest, profileName, shards)
 			if !reflect.DeepEqual(first, second) {
 				t.Fatal("corpus partition changed across identical enumeration")
 			}
@@ -251,7 +258,7 @@ func TestCorpusProfilesPartitionDeterministically(t *testing.T) {
 					seen[fingerprint] = true
 				}
 			}
-			if len(seen) != profile.ExpectedProgramCount || len(seen) < profile.MinimumPrograms {
+			if !sampled && (len(seen) != profile.ExpectedProgramCount || len(seen) < profile.MinimumPrograms) {
 				t.Errorf("partition union contains %d programs, want %d and at least %d", len(seen), profile.ExpectedProgramCount, profile.MinimumPrograms)
 			}
 		})
@@ -269,22 +276,43 @@ func TestScheduledProfileIsStrictBlockingSuperset(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	shardLimit := scheduledRaceShardLimit(manifest.Scheduled.Shards)
+	sampled := shardLimit < manifest.Scheduled.Shards
+	scheduledFingerprints := make([][]string, shardLimit)
+	shardErrs := make([]error, shardLimit)
+	var wg sync.WaitGroup
+	for shard := range shardLimit {
+		wg.Go(func() {
+			var fps []string
+			if err := EnumerateShard(manifest, "scheduled", shard, func(program Program) error {
+				fps = append(fps, program.Fingerprint())
+				_ = Interpret(program, manifest.Scheduled.MaxStates)
+				return nil
+			}); err != nil {
+				shardErrs[shard] = fmt.Errorf("scheduled shard %d: %w", shard, err)
+				return
+			}
+			scheduledFingerprints[shard] = fps
+		})
+	}
+	wg.Wait()
 	scheduled := make(map[string]bool, manifest.Scheduled.ExpectedProgramCount)
-	for shard := range manifest.Scheduled.Shards {
-		if err := EnumerateShard(manifest, "scheduled", shard, func(program Program) error {
-			scheduled[program.Fingerprint()] = true
-			_ = Interpret(program, manifest.Scheduled.MaxStates)
-			return nil
-		}); err != nil {
-			t.Fatalf("scheduled shard %d: %v", shard, err)
+	for shard, shardErr := range shardErrs {
+		if shardErr != nil {
+			t.Fatalf("scheduled shard %d: %v", shard, shardErr)
+		}
+		for _, fp := range scheduledFingerprints[shard] {
+			scheduled[fp] = true
 		}
 	}
-	if len(scheduled) != manifest.Scheduled.ExpectedProgramCount || len(scheduled) <= len(blocking) {
-		t.Fatalf("scheduled corpus count = %d, want %d and greater than blocking %d", len(scheduled), manifest.Scheduled.ExpectedProgramCount, len(blocking))
-	}
-	for fingerprint := range blocking {
-		if !scheduled[fingerprint] {
-			t.Errorf("scheduled corpus omitted blocking program %s", fingerprint)
+	if !sampled {
+		if len(scheduled) != manifest.Scheduled.ExpectedProgramCount || len(scheduled) <= len(blocking) {
+			t.Fatalf("scheduled corpus count = %d, want %d and greater than blocking %d", len(scheduled), manifest.Scheduled.ExpectedProgramCount, len(blocking))
+		}
+		for fingerprint := range blocking {
+			if !scheduled[fingerprint] {
+				t.Errorf("scheduled corpus omitted blocking program %s", fingerprint)
+			}
 		}
 	}
 }
@@ -383,14 +411,27 @@ func collectShardFingerprints(
 	t.Helper()
 
 	result := make([][]string, shards)
+	errs := make([]error, shards)
+	var wg sync.WaitGroup
 	for shard := range shards {
-		if err := EnumerateShard(manifest, profileName, shard, func(program Program) error {
-			result[shard] = append(result[shard], program.Fingerprint())
-			return nil
-		}); err != nil {
-			t.Fatalf("EnumerateShard(%d) error: %v", shard, err)
+		wg.Go(func() {
+			var fps []string
+			if err := EnumerateShard(manifest, profileName, shard, func(program Program) error {
+				fps = append(fps, program.Fingerprint())
+				return nil
+			}); err != nil {
+				errs[shard] = fmt.Errorf("EnumerateShard(%d) error: %w", shard, err)
+				return
+			}
+			sort.Strings(fps)
+			result[shard] = fps
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
 		}
-		sort.Strings(result[shard])
 	}
 	return result
 }

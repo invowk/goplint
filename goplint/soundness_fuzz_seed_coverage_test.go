@@ -4,7 +4,9 @@ package goplint
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,8 +19,6 @@ import (
 	"testing"
 
 	"github.com/invowk/goplint/internal/protocoloracle"
-	"github.com/invowk/goplint/internal/soundnessevidence"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 const fuzzSeedCoverageFormatVersion = 2
@@ -114,17 +114,12 @@ func TestFuzzSeedCoverageMatchesAuditMatrix(t *testing.T) {
 
 	got := make(map[string]bool, len(manifest.Entries))
 	registrationCounts := make(map[string]generatedComparisonCounts)
-	populationObservations := make([]soundnessgate.ObservedMember, 0)
 	for _, entry := range manifest.Entries {
 		if entry.Finding == "" || got[entry.Finding] {
 			t.Fatalf("empty or duplicate fuzz seed coverage finding: %+v", entry)
 		}
 		got[entry.Finding] = true
 		observation := validateCommittedFuzzSeedExpectation(t, fuzzSeedCoverageEntryExpectation(entry))
-		populationObservations = append(populationObservations,
-			soundnessgate.ObservedMember{PopulationID: "decoded-seeds", MemberID: "finding:" + entry.Finding},
-			soundnessgate.ObservedMember{PopulationID: "historical-counterexamples", MemberID: "finding:" + entry.Finding},
-		)
 		if entry.RegistrationID != "" {
 			counts := registrationCounts[entry.RegistrationID]
 			counts.add(observation.Comparisons)
@@ -153,10 +148,6 @@ func TestFuzzSeedCoverageMatchesAuditMatrix(t *testing.T) {
 		}
 		categoryRegistrations[entry.RegistrationID] = true
 		registrationCounts[entry.RegistrationID] = generatedComparisonCounts{Identities: 1}
-		populationObservations = append(populationObservations,
-			soundnessgate.ObservedMember{PopulationID: "decoded-seeds", MemberID: "category:" + entry.RegistrationID},
-			soundnessgate.ObservedMember{PopulationID: "historical-counterexamples", MemberID: "category:" + entry.RegistrationID},
-		)
 	}
 
 	seenClasses := make(map[string]bool, len(manifest.BoundaryClasses))
@@ -166,10 +157,6 @@ func TestFuzzSeedCoverageMatchesAuditMatrix(t *testing.T) {
 		}
 		seenClasses[boundary.Class] = true
 		_ = validateCommittedFuzzSeedExpectation(t, fuzzSeedBoundaryExpectation(boundary))
-		populationObservations = append(populationObservations, soundnessgate.ObservedMember{
-			PopulationID: "decoded-seeds",
-			MemberID:     "boundary:" + boundary.Class,
-		})
 	}
 	for _, required := range []string{
 		"alias-copy", "alias-kill", "branch-join-topology", "call-return-topology",
@@ -180,14 +167,9 @@ func TestFuzzSeedCoverageMatchesAuditMatrix(t *testing.T) {
 			t.Errorf("required fuzz boundary class %q has no exact decoded seed", required)
 		}
 	}
-
-	for registrationID := range registrationCounts {
-		populationObservations = append(populationObservations, soundnessgate.ObservedMember{
-			PopulationID: "protocol-categories",
-			MemberID:     registrationID,
-		})
+	if len(registrationCounts) == 0 {
+		t.Fatal("fuzz seed coverage checked zero registrations")
 	}
-	emitSoundnessSubgateReport(t, observedPopulations(t, populationObservations))
 }
 
 type fuzzSeedExpectation struct {
@@ -249,7 +231,8 @@ func validateCommittedFuzzSeedExpectation(
 	}
 	seedPath := filepath.Join("testdata", "fuzz", expectation.Target, expectation.Seed)
 	data := readCommittedByteFuzzSeed(t, seedPath)
-	digest := soundnessevidence.DigestBytes(data)
+	sum := sha256.Sum256(data)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
 	if digest != expectation.SeedDigest {
 		t.Errorf("fuzz seed %s digest = %q, want %q", seedPath, digest, expectation.SeedDigest)
 	}
