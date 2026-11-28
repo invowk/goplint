@@ -149,7 +149,7 @@ func (h *Handler) Validate() error {
 // NewHandler validates Config (the parameter type) but NOT Handler (the return type).
 // The old heuristic would accept this because cfg.Validate() exists in the body.
 // The receiver-aware check correctly flags this.
-func NewHandler(cfg Config) (*Handler, error) { // want `constructor constructorvalidates\.NewHandler returns constructorvalidates\.Handler which has Validate\(\) but never calls it`
+func NewHandler(cfg Config) (*Handler, error) { // want NewHandler:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewHandler:2" `constructor constructorvalidates\.NewHandler returns constructorvalidates\.Handler which has Validate\(\) but never calls it`
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -464,7 +464,7 @@ func (g *Gateway) Validate() error {
 }
 
 // NewGateway calls gc.Validate() on GatewayConfig, not on Gateway — flagged.
-func NewGateway(gc GatewayConfig) (*Gateway, error) { // want `constructor constructorvalidates\.NewGateway returns constructorvalidates\.Gateway which has Validate\(\) but never calls it`
+func NewGateway(gc GatewayConfig) (*Gateway, error) { // want NewGateway:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewGateway:2" `constructor constructorvalidates\.NewGateway returns constructorvalidates\.Gateway which has Validate\(\) but never calls it`
 	if err := gc.Validate(); err != nil {
 		return nil, err
 	}
@@ -815,7 +815,7 @@ func NewHelperOriginChecked(label HelperLabel) (HelperOriginValue, error) { // w
 
 // NewHelperOriginPassthroughChecked routes the value through a trivial
 // pass-through helper and still validates the exact returned object.
-func NewHelperOriginPassthroughChecked(value HelperOriginValue) (HelperOriginValue, error) {
+func NewHelperOriginPassthroughChecked(value HelperOriginValue) (HelperOriginValue, error) { // want NewHelperOriginPassthroughChecked:"protocol-summary:v5:constructorvalidates:constructorvalidates.NewHelperOriginPassthroughChecked:2"
 	routed, err := passthroughHelperOriginValue(value)
 	if err != nil {
 		return HelperOriginValue{}, err

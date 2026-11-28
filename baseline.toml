@@ -2,7 +2,7 @@
 #
 # goplint baseline — accepted DDD compliance findings
 # Regenerate: make update-baseline
-# Total: 1576 findings
+# Total: 1588 findings
 
 # Bare primitive type usage
 [primitive]
@@ -31,6 +31,7 @@ entries = [
     { id = "gpl4_0368fbff5674d4174ec31e42853fe52439ec0231210dd07eb10eec6ad1ca51aa", message = "parameter \"called\" of goplint.markPromotedEmbeddedDelegations uses primitive type string (in map key)" },
     { id = "gpl4_036a955cf80b5dffa863d18d38a00370ee28c9323a28b14081eec43966e104f2", message = "struct field goplint.staleDiagnosticKey.message uses primitive type string" },
     { id = "gpl4_03dfc9df3a7bb1257da0a7dbfabf0a400682c45aa6671ed231258b00393928f6", message = "return value of goplint.unvalidatedCastMessage uses primitive type string" },
+    { id = "gpl4_0409cec641078e3ff9a1791a625d56009471898321e0fd196503eaafa4169a88", message = "struct field goplint.branchingSSAValidationProof.callIdx uses primitive type int" },
     { id = "gpl4_042c858bc5f2bcfe58e0a3611fde0f3082ab2cfa29e58883fbc2e7bfb329bd0f", message = "parameter \"maxWitnessSteps\" of goplint.addCFGWitnessMeta uses primitive type int" },
     { id = "gpl4_04739c43afa793bd071a834894e43a4c159d2c3f7a24b1db3a431ea5dcf45a5c", message = "parameter \"typeName\" of goplint.findHelperMethodDelegations uses primitive type string" },
     { id = "gpl4_04878dbe627c0cff12588904c78eee7cf87ef8f32f8f0e43da4a9c1fe023ff36", message = "parameter \"objectKey\" of goplint.constructorSSAIdentityModel.delegatedCallForObject uses primitive type string" },
@@ -67,6 +68,7 @@ entries = [
     { id = "gpl4_092a6033b610c6feb4b84c4619a6173bb86e6732ba1808911d1f7f78b63c285b", message = "return value of goplint.commandMethodCall uses primitive type string" },
     { id = "gpl4_092ee94833cb983ac054ef687884ffbe5eb82647aa2886ba96947087956beb72", message = "parameter \"findingID\" of goplint.reportDiagnosticWithMeta uses primitive type string" },
     { id = "gpl4_09ad63f782ae8b382e4e246e84ab9fc2f8e1bc1e49f2e491fefb3b0bb1ac574b", message = "parameter \"maxStates\" of protocoloracle.Interpret uses primitive type int" },
+    { id = "gpl4_09f6606d1a55fb1dedac594652005a2aa7303753b7d1f0cce1de3c96833fd09a", message = "parameter \"idx\" of goplint.branchingSSASummaryState.recordMutation uses primitive type int" },
     { id = "gpl4_0a410c36e1a23314a5ae4b479e7cdfec7382c9757e52d1451decd22c88330466", message = "parameter \"requiredFlags\" of goplint.filterAndEnsureFlags uses primitive type []string" },
     { id = "gpl4_0a81be83423a4ceaa378e54a33f1c51dd85ffece255634b25356fd0165127046", message = "return value of goplint.StaleExceptionPatternFromDiagnostic uses primitive type string" },
     { id = "gpl4_0a9b03e69273791a0e394993d2cd9e606bdf3cc540e60c7ad8da1ca1595a6c20", message = "return value of goplint.interprocWitnessIdentity uses primitive type string" },
@@ -320,6 +322,7 @@ entries = [
     { id = "gpl4_35c61b0fd2c92cc4cf8b45adba72acad20ea64152e307d9566f22795bb600571", message = "return value of protocoloracle.projectionVariableName uses primitive type string" },
     { id = "gpl4_35c8e1e27fd0b783eee2ed48529326316fee7ee7c4cdc674fd715301fc94eeb2", message = "parameter \"name\" of protocoloracle.BoundsManifest.Profile uses primitive type string" },
     { id = "gpl4_35f38891f5aad84559f344a9e972801b29db9c14361af1c9f714a7fdcf5fcddc", message = "struct field goplint.protocolDeferredErrorProgram.continuations uses primitive type string (in map key)" },
+    { id = "gpl4_35fb40ceb4698a6ce1e9a4a02716171984b3340676c6f35d357334836878e732", message = "struct field goplint.branchingSSAValidationProof.errorSlot uses primitive type int" },
     { id = "gpl4_366892d0f55818462d77815465fb1bd2031c3bebfd498c952ce58422f704ab00", message = "struct field goplint.semanticEvidenceTraceEvent.CaseID uses primitive type string" },
     { id = "gpl4_367c81e8bfa9d2b853674e63448b014aaac5b5aa5a59b6fa15bc93cb513c1f76", message = "return value of goplint.interprocNodeID.Key uses primitive type string" },
     { id = "gpl4_36b5fb20bb1eb9559f970a5049022478c1a685d1da479fe4ec9e14f296a9399c", message = "return value of goplint.strconvItoa uses primitive type string" },
@@ -572,6 +575,7 @@ entries = [
     { id = "gpl4_62a2d3eb4f9d15addfab7d23c3e81a40044f3e425f896361c2868cfef57d7d9d", message = "return value of goplint.countParams uses primitive type int" },
     { id = "gpl4_62b3b3099b8f2771111d06a0f40ab2a3f53223de17e322e4fd42fc0bbc3d4d2c", message = "parameter \"findingsPath\" of goplint.installDiagnosticReporter uses primitive type string" },
     { id = "gpl4_62c749b3092b76478677e90cf4bcf8de023208539f42367652d6b1b56901abc9", message = "struct field goplint.CategorySpec.BaselineLabel uses primitive type string" },
+    { id = "gpl4_62df1e8880111a5606f0e996b533e8413e42d86389f1b3de4a6c464b5daa0ae9", message = "parameter \"errorSlot\" of goplint.ssaReturnProvenValidatedByInvocation uses primitive type int" },
     { id = "gpl4_637ca0a95a604ce0073f9ac6f3133f0f5a7eb1f5ac9efe9e2f072db9c280340b", message = "struct field goplint.flagState.configPath uses primitive type string" },
     { id = "gpl4_63d75209f1f4707e37f806598d17636419c295b0211d2c363eac3b9dab055649", message = "parameter \"funcKey\" of goplint.buildInterprocSupergraphFromReachableBlocks uses primitive type string" },
     { id = "gpl4_63e7d8bd3cf9733b0f7c819d4b0637e3109d2edeecdc880d2f546b3787c683cc", message = "parameter \"path\" of repositoryaudit.Load uses primitive type string" },
@@ -751,9 +755,11 @@ entries = [
     { id = "gpl4_846cf203f6a7e0d3abf7859d8432a27540e3fb4ae6c944a78df2b2295eb617e9", message = "parameter \"kind\" of goplint.inspectFieldList uses primitive type string" },
     { id = "gpl4_8476ffb8e2399c06422c855db42e2844e24d5c3c954e07f9c9f31b61b0c7ead4", message = "parameter \"kind\" of goplint.protocolSourceProcedureKey uses primitive type string" },
     { id = "gpl4_84962804909c88d0ced9cf9ac83d8068008bfd42e1229e88c91904fbe8b8934d", message = "return value of goplint.parseIncludePackagesOverride uses primitive type []string" },
+    { id = "gpl4_85126223436b7a94d06965131101bb343ff271146b6c0c7a3c124746192c160a", message = "struct field goplint.branchingSSAEffectPoint.idx uses primitive type int" },
     { id = "gpl4_851d5bc169f3bb1744337a4193837ef3fc8cd77d3d80a72d79c36e0fa56cfff2", message = "parameter \"maxWitnessSteps\" of goplint.addCFGWitnessCallChainMeta uses primitive type int" },
     { id = "gpl4_854f2b28de9e87c1f5a1ba4faa1c03115688dc24d3d58fa6d4d91f405f2265c5", message = "parameter \"summaryStack\" of goplint.ubvGraphNodeEdgeTag uses primitive type string (in map key)" },
     { id = "gpl4_8560f20a05cdda0da60b968a5e38fcf8ab530d836e66a31d74d26eb79fc8325d", message = "return value of goplint.diagnosticMeta uses primitive type string (in map key and value)" },
+    { id = "gpl4_858755c23644fe56e2584f810e07c5bdc3f6e990d470cce367e58d846bc8afb3", message = "parameter \"name\" of goplint.isKnownReadOnlyStdlibFunc uses primitive type string" },
     { id = "gpl4_858bb2204974af0265c3f7934ce861c49a163e6bbe7fdd604506375a14f81fff", message = "parameter \"visiting\" of goplint.protocolCollectRecursiveSummaryNode uses primitive type string (in map key)" },
     { id = "gpl4_8590f0427b2d93ff2fda58da1e4bdad96fadb155611b2bfff9a8a11d0114f699", message = "return value of goplint.encodeCFGSSAPredicateFormulaWithPrefix uses primitive type string" },
     { id = "gpl4_85dd8c2b6c2d40b949981dad7bd5cfa82869a63b84e6a6125d56b3d847bba5a4", message = "struct field goplint.callFrame.callSite uses primitive type string" },
@@ -782,6 +788,7 @@ entries = [
     { id = "gpl4_89ccf1ea0c7cecd443f94878614aca2efac6ed4ef179e588ced83104dd85aee9", message = "parameter \"reviewAfter\" of goplint.reviewDateInvalidMessage uses primitive type string" },
     { id = "gpl4_89df9a69e59ff243cf3e74d5620757315086dd876be84884f8bc44bfa6fd7972", message = "parameter \"left\" of goplint.stringsCompare uses primitive type string" },
     { id = "gpl4_8a2635365ef7764d28daa9c4df08cc89a717af23bf2d08997d6c8a4c4caffd18", message = "parameter \"originKey\" of goplint.reportSSAUnavailableUBVInconclusive uses primitive type string" },
+    { id = "gpl4_8a43efe345207f5400fc9d86ca58a3bf205fbbcdbad6c0a809fece5d6b5b6118", message = "parameter \"idx\" of goplint.applyImportedEffectsToBranchingState uses primitive type int" },
     { id = "gpl4_8a43ffcff67c7a2f2dc862bdd7ddae9eb0d3be24ea059c0c9334f998e5526255", message = "parameter \"dischargedWitnesses\" of goplint.runIFDSPropagationWithStatsOptions uses primitive type string (in map key)" },
     { id = "gpl4_8a6a0618f32726eca510fe578000707692f36c65f9f2e806d6a2fb8d80ca40f7", message = "parameter \"flagName\" of goplint.parseFlagToken uses primitive type string" },
     { id = "gpl4_8a7005f0668504e9afb1ad745c79677582038d0be4f1108f7c6829539becf85b", message = "parameter \"findings\" of goplint.WriteBaseline uses primitive type string (in map key)" },
@@ -908,6 +915,7 @@ entries = [
     { id = "gpl4_9dce127138095458704ada4f1e605ed716abc85dc6bf9cda6a9b6e98872e0638", message = "struct field protocoloracle.GoProjectionTrace.Nodes uses primitive type int" },
     { id = "gpl4_9e66aeae6ee5c0cf451631ccd46b1a90aa25dd059e9a3aeeab9f97ea3e814dda", message = "struct field goplint.baselineIDOwner.message uses primitive type string" },
     { id = "gpl4_9e6e86b2dad7b6d941c215ff77331b6cc3841f531df10badbdc5a6d4720dc273", message = "struct field targeted-mutation.commandResult.Output uses primitive type string" },
+    { id = "gpl4_9e96ec38b7a6d1879e7c85f00bcc5605bdecf1873d7a38968dcd24bab5b9202c", message = "parameter \"pkgPath\" of goplint.isKnownReadOnlyStdlibFunc uses primitive type string" },
     { id = "gpl4_9eb0a7fcb38ef8dfc3cbbddc28dac97776fb0b772766658f3326ea935778970f", message = "return value of goplint.cfgOutcomeMetaWithWitness uses primitive type string (in map key and value)" },
     { id = "gpl4_9ed37c6b2285fb90e36cf1104b56367f7d6857a57956becba19beb66039ace33", message = "return value of protocoloracle.referenceSummary.key uses primitive type string" },
     { id = "gpl4_9f018368e81355ef71b7663cd2118681a15ba0e62ca20bf8c2eb29e74869284c", message = "parameter \"ctorName\" of goplint.reportConstructorErrorUsageFinding uses primitive type string" },
@@ -1053,6 +1061,7 @@ entries = [
     { id = "gpl4_b880f490cba2c440f84d6ea33d586374ac48d1ccd021ac8d29a5e8d657f5b977", message = "struct field goplint.cfgSSAConstraintEvidence.WitnessPath uses primitive type []int32" },
     { id = "gpl4_b894acce5a36ae95202e331137af3cabaa4fa8ebd59b8c20adcd50773372e21d", message = "parameter \"callChain\" of goplint.cloneCallChain uses primitive type []string" },
     { id = "gpl4_b8ac0469d4216b86188bf74ba48fffbae475e95affd6b312ae26a5ca6a35e9a0", message = "return value of goplint.delegatedFieldNameForArg uses primitive type string" },
+    { id = "gpl4_b94ff374c2c9d9ed79aed3e02e38ab842b29f00eb12d468331e9e90202889277", message = "parameter \"idx\" of goplint.branchingSSASummaryState.inspectInstruction uses primitive type int" },
     { id = "gpl4_b96130c7c3d96716dabedacc4cdaf5958054df91583d25a26acb2eb61e4a6531", message = "parameter \"resultSlot\" of goplint.buildConstructorSSAIdentityModel uses primitive type int" },
     { id = "gpl4_b98084f958e5ef8ce39c770bbc40ff876f058db0f0a9fb6e208fbaae07027011", message = "struct field repositoryaudit.InputBinding.Flags uses primitive type []string" },
     { id = "gpl4_b98f8aaaa2acb30997688f6b4270035ddfbd21d0e2ddd3d7321ca15ff684e106", message = "struct field repositoryaudit.analyzerExecution.PeakRSSBytes uses primitive type int64" },
@@ -1085,6 +1094,7 @@ entries = [
     { id = "gpl4_bda9038631a049e5c83f995bc0d2af9175da7bbf513855d308bdc56a234aae15", message = "parameter \"data\" of goplint.ForEachAnalysisResult uses primitive type []byte" },
     { id = "gpl4_bde50afb690592c16f8cb96be2fe500204377dfab30dafb32fa3258dc4b031d7", message = "return value of goplint.protocolASTBuiltinName uses primitive type string" },
     { id = "gpl4_be81d3ca4afc204eee56f9f396f646cabb3eada231768b75a4a1a2280992a0df", message = "return value of goplint.cloneConstructorBlockSet uses primitive type int32 (in map key)" },
+    { id = "gpl4_bead792d398d071f6ac2b0a183a837a204b91193e858057823f4492c7b8f5f94", message = "return value of goplint.ssaInstrIndexInBlock uses primitive type int" },
     { id = "gpl4_bebc3b81d92fac6d14c9088ed4537d211ca548545e2ba8121740c66b1bbf37ff", message = "parameter \"category\" of goplint.reportInconclusiveFindingWithMetaIfNotBaselined uses primitive type string" },
     { id = "gpl4_bf12f76e323b3f8d244f8d134c1fe1a1c758430a741ce0e6ab040e5c0eb0eb6c", message = "struct field benchmarkpolicy.BenchmarkThreshold.MaxAllocations uses primitive type float64" },
     { id = "gpl4_bfdf06a33bf2b36babf732fdc62ed907f75cd3b1cba92183c7cac8f0a54c52af", message = "parameter \"cuePath\" of goplint.extractCUEDisjunctionMembers uses primitive type string" },
@@ -1285,6 +1295,7 @@ entries = [
     { id = "gpl4_e25ff6cf2e7883fe06c646039f26641b319bbf5ac64bb4b96ceba645d037493f", message = "parameter \"key\" of goplint.summaryStackScope.contains uses primitive type string" },
     { id = "gpl4_e28020936b991bd65c5cf55e7017cfcfb900ad0057edee6b689edcc57e7cd2ee", message = "struct field benchmarkpolicy.BenchmarkThreshold.MaxBytes uses primitive type float64" },
     { id = "gpl4_e2d40cfc1259880832b005521e9bf962011210cfff32e29a20d3dfdea199c39d", message = "struct field targeted-mutation.targetedMutation.AfterSHA256 uses primitive type string" },
+    { id = "gpl4_e2ed6b84049e111166cca00070c8ae374d804403c5ff80f055424db42a9caa12", message = "parameter \"idx\" of goplint.branchingSSASummaryState.inspectCallInstruction uses primitive type int" },
     { id = "gpl4_e34f94975905c480267e8230cd62f60f8bcb70a450cccaa72c758658f2d92fd7", message = "return value of protocoloracle.referenceEntryFact.key uses primitive type string" },
     { id = "gpl4_e3639e565ad685d71d11f194957e3f6f1fa064978a0e73bd848c7374a2a3262b", message = "parameter \"pathAnchors\" of goplint.refineAssignedCastPathResult uses primitive type string (in map key and value)" },
     { id = "gpl4_e3728eed2478232d11ca87acea8fad76688ffa3e024009d3a7a60ba3531d3f4b", message = "return value of goplint.CountBaselineDiagnosticsFromAnalysisJSON uses primitive type int" },
@@ -1414,6 +1425,7 @@ entries = [
     { id = "gpl4_fa396d3d4d60665caf6efeed1a23e8b8b5c6a62277c6aff712a527f5d80f83a6", message = "return value of goplint.cfaCastFindingScope.findingID uses primitive type string" },
     { id = "gpl4_fa901bd8f88cd85fa56f9ca654faa9e5454dcb5d4a71b4f097aad025d2ff45bf", message = "parameter \"originalArgs\" of goplint.generateBaselineWithRunner uses primitive type []string" },
     { id = "gpl4_fabb9563d4284ff90778f62f33f05714a29dc3b213d0636b7d4039a4ec117e46", message = "struct field goplint.interprocPathResult.Witness uses primitive type []int32" },
+    { id = "gpl4_fb87e3bfcf7e4ecc8c81c8811d581a87be26b47adfa47f02a04340d23f19a4a2", message = "parameter \"mutIdx\" of goplint.ssaMutationStrictlyBeforeCall uses primitive type int" },
     { id = "gpl4_fbd7e30593d701ee797b2515d625dd4a9e734e73c49cc79773c00f567bd682aa", message = "struct field goplint.staleDiagnosticKey.posn uses primitive type string" },
     { id = "gpl4_fbda3a4198a0c4b3ce23249afd6341e08deacfe8830d378de61e1254757ea58b", message = "parameter \"arg\" of goplint.parseFlagToken uses primitive type string" },
     { id = "gpl4_fc36cc2fa7f140e0ef08ef8b324e9be14207db4865dd13ad25d4577920401150", message = "parameter \"root\" of repositoryaudit.executeAnalyzer uses primitive type string" },

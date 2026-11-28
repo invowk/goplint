@@ -448,12 +448,7 @@ func protocolValueMayCarryMutableIdentity(value ssa.Value) bool {
 	if value == nil || value.Type() == nil {
 		return false
 	}
-	switch types.Unalias(value.Type()).Underlying().(type) {
-	case *types.Pointer, *types.Slice, *types.Map, *types.Interface, *types.Chan, *types.Signature:
-		return true
-	default:
-		return false
-	}
+	return protocolTypeMayShareMutableIdentity(value.Type(), make(map[types.Type]bool))
 }
 
 func transferProtocolPhi(
