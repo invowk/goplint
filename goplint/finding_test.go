@@ -141,10 +141,12 @@ func TestPackageScopedFindingIDSeparatesEqualPackageLeafNames(t *testing.T) {
 	}
 
 	baseline := &BaselineConfig{
-		Primitive: BaselineCategory{Entries: []BaselineFinding{{
-			ID:      leftID,
-			Message: "struct field shared.Value.Name uses primitive type string",
-		}}},
+		categories: map[string]BaselineCategory{
+			CategoryPrimitive: {Entries: []BaselineFinding{{
+				ID:      leftID,
+				Message: "struct field shared.Value.Name uses primitive type string",
+			}}},
+		},
 	}
 	baseline.buildLookup()
 	if !baseline.ContainsFinding(CategoryPrimitive, leftID, "same human message") {

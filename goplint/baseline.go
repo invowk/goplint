@@ -5,7 +5,6 @@ package goplint
 import (
 	"fmt"
 	"os"
-	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -18,41 +17,7 @@ import (
 // new regressions are reported. Use loadBaseline to parse from disk and
 // writeBaseline to generate from collected findings.
 type BaselineConfig struct {
-	Primitive                     BaselineCategory `toml:"primitive"`
-	MissingValidate               BaselineCategory `toml:"missing-validate"`
-	MissingStringer               BaselineCategory `toml:"missing-stringer"`
-	MissingConstructor            BaselineCategory `toml:"missing-constructor"`
-	WrongConstructorSig           BaselineCategory `toml:"wrong-constructor-sig"`
-	WrongValidateSig              BaselineCategory `toml:"wrong-validate-sig"`
-	WrongStringerSig              BaselineCategory `toml:"wrong-stringer-sig"`
-	MissingFuncOptions            BaselineCategory `toml:"missing-func-options"`
-	MissingImmutability           BaselineCategory `toml:"missing-immutability"`
-	MissingStructValidate         BaselineCategory `toml:"missing-struct-validate"`
-	WrongStructValidateSig        BaselineCategory `toml:"wrong-struct-validate-sig"`
-	UnvalidatedCast               BaselineCategory `toml:"unvalidated-cast"`
-	UnusedValidateResult          BaselineCategory `toml:"unused-validate-result"`
-	UnusedConstructorError        BaselineCategory `toml:"unused-constructor-error"`
-	MissingConstructorValidate    BaselineCategory `toml:"missing-constructor-validate"`
-	IncompleteValidateDelegation  BaselineCategory `toml:"incomplete-validate-delegation"`
-	NonZeroValueField             BaselineCategory `toml:"nonzero-value-field"`
-	WrongFuncOptionType           BaselineCategory `toml:"wrong-func-option-type"`
-	EnumCueMissingGo              BaselineCategory `toml:"enum-cue-missing-go"`
-	EnumCueExtraGo                BaselineCategory `toml:"enum-cue-extra-go"`
-	UseBeforeValidateSameBlock    BaselineCategory `toml:"use-before-validate-same-block"`
-	UseBeforeValidateCrossBlock   BaselineCategory `toml:"use-before-validate-cross-block"`
-	SuggestValidateAll            BaselineCategory `toml:"suggest-validate-all"`
-	MissingConstructorErrorReturn BaselineCategory `toml:"missing-constructor-error-return"`
-	RedundantConversion           BaselineCategory `toml:"redundant-conversion"`
-	MissingStructValidateFields   BaselineCategory `toml:"missing-struct-validate-fields"`
-	UnvalidatedBoundaryRequest    BaselineCategory `toml:"unvalidated-boundary-request"`
-	CrossPlatformPath             BaselineCategory `toml:"cross-platform-path"`
-	PathmatrixDivergent           BaselineCategory `toml:"pathmatrix-divergent-pass-relative"`
-	MissingCommandWaitDelay       BaselineCategory `toml:"missing-command-waitdelay"`
-	CueFedPathNativeClean         BaselineCategory `toml:"cue-fed-path-native-clean"`
-	PathBoundaryPrefix            BaselineCategory `toml:"path-boundary-prefix"`
-	VolumeMountHostToSlash        BaselineCategory `toml:"volume-mount-host-toslash"`
-	CobraCommandContext           BaselineCategory `toml:"cobra-command-context"`
-	PathDomainNativeFilepath      BaselineCategory `toml:"path-domain-native-filepath"`
+	categories map[string]BaselineCategory
 
 	// lookupByID is an O(1) index keyed by category → finding ID.
 	lookupByID map[string]map[string]bool
@@ -110,14 +75,18 @@ func loadBaseline(path string, strictMissing bool) (*BaselineConfig, error) {
 		return nil, fmt.Errorf("reading baseline: %w", err)
 	}
 
-	var cfg BaselineConfig
-	meta, err := toml.Decode(string(data), &cfg)
+	var raw map[string]BaselineCategory
+	meta, err := toml.Decode(string(data), &raw)
 	if err != nil {
 		return nil, fmt.Errorf("parsing baseline TOML: %w", err)
+	}
+	if unknown := unknownBaselineCategories(raw); len(unknown) > 0 {
+		return nil, fmt.Errorf("parsing baseline TOML: unknown keys: %s", strings.Join(unknown, ", "))
 	}
 	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
 		return nil, fmt.Errorf("parsing baseline TOML: unknown keys: %s", joinTOMLKeys(undecoded))
 	}
+	cfg := BaselineConfig{categories: raw}
 	if err := validateBaselineEntries(&cfg); err != nil {
 		return nil, err
 	}
@@ -263,37 +232,29 @@ func WriteBaseline(path string, findings map[string][]BaselineFinding) error {
 }
 
 func (b *BaselineConfig) categoryForName(name string) BaselineCategory {
-	cat, ok := b.categoriesByName()[name]
-	if !ok {
+	if b == nil {
 		return BaselineCategory{}
 	}
-	return cat
+	return b.categories[name]
 }
 
-func (b *BaselineConfig) categoriesByName() map[string]BaselineCategory {
-	if b == nil {
+func unknownBaselineCategories(raw map[string]BaselineCategory) []string {
+	if len(raw) == 0 {
 		return nil
 	}
-	value := reflect.ValueOf(*b)
-	typ := value.Type()
-	categoryType := reflect.TypeFor[BaselineCategory]()
-	categories := make(map[string]BaselineCategory, len(BaselinedCategoryNames()))
-	for i := range typ.NumField() {
-		field := typ.Field(i)
-		if field.Type != categoryType {
-			continue
-		}
-		tag, _, _ := strings.Cut(field.Tag.Get("toml"), ",")
-		if tag == "" || tag == "-" {
-			continue
-		}
-		category, ok := reflect.TypeAssert[BaselineCategory](value.Field(i))
-		if !ok {
-			continue
-		}
-		categories[tag] = category
+	names := BaselinedCategoryNames()
+	allowed := make(map[string]bool, len(names))
+	for _, name := range names {
+		allowed[name] = true
 	}
-	return categories
+	var unknown []string
+	for key := range raw {
+		if !allowed[key] {
+			unknown = append(unknown, key)
+		}
+	}
+	slices.Sort(unknown)
+	return unknown
 }
 
 // emptyBaseline returns a baseline that matches nothing.

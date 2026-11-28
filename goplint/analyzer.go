@@ -600,71 +600,16 @@ func reportOverdueExceptions(pass *analysis.Pass, cfg *ExceptionConfig, state *f
 	}
 
 	pos := pass.Files[0].Package
-	reportOverdueReviewDate(
-		pass,
-		pos,
-		state,
-		"settings.exception_review_after",
-		cfg.Settings.ExceptionReviewAfter,
-		cfg.Settings.ExceptionReviewBlockedBy,
-		true,
-	)
-
-	for _, exc := range cfg.Exceptions {
-		reportOverdueReviewDate(pass, pos, state, exc.Pattern, exc.ReviewAfter, exc.BlockedBy, false)
-	}
-}
-
-func reportOverdueReviewDate(
-	pass *analysis.Pass,
-	pos token.Pos,
-	state *flagState,
-	subject string,
-	reviewAfter string,
-	blockedBy string,
-	settingsReview bool,
-) {
-	if reviewAfter == "" {
-		return
-	}
-	reviewDate, err := time.Parse("2006-01-02", reviewAfter)
-	if err != nil {
-		msg := reviewDateInvalidMessage(subject, reviewAfter, err, settingsReview)
-		findingID := PackageScopedFindingID(pass, CategoryOverdueReview, subject, "invalid-date")
-		if !shouldReportOverdueReviewFinding(state, findingID) {
-			return
+	for _, res := range evaluateExceptionReviewDates(cfg, time.Now()) {
+		var findingID string
+		if res.invalidDate {
+			findingID = PackageScopedFindingID(pass, CategoryOverdueReview, res.finding.Subject, "invalid-date")
+		} else {
+			findingID = PackageScopedFindingID(pass, CategoryOverdueReview, res.finding.Subject)
 		}
-		reportDiagnostic(pass, pos, CategoryOverdueReview, findingID, msg)
-		return
+		if !shouldReportOverdueReviewFinding(state, findingID) {
+			continue
+		}
+		reportDiagnostic(pass, pos, CategoryOverdueReview, findingID, res.finding.Message)
 	}
-	if !time.Now().After(reviewDate) {
-		return
-	}
-	msg := reviewDateOverdueMessage(subject, reviewAfter, settingsReview)
-	if blockedBy != "" {
-		msg += fmt.Sprintf(" (blocked by: %s)", blockedBy)
-	}
-	findingID := PackageScopedFindingID(pass, CategoryOverdueReview, subject)
-	if !shouldReportOverdueReviewFinding(state, findingID) {
-		return
-	}
-	reportDiagnostic(pass, pos, CategoryOverdueReview, findingID, msg)
-}
-
-func reviewDateInvalidMessage(subject string, reviewAfter string, err error, settingsReview bool) string {
-	if settingsReview {
-		return fmt.Sprintf(
-			"exception review %q has invalid review_after date %q: %v",
-			subject, reviewAfter, err)
-	}
-	return fmt.Sprintf(
-		"exception pattern %q has invalid review_after date %q: %v",
-		subject, reviewAfter, err)
-}
-
-func reviewDateOverdueMessage(subject string, reviewAfter string, settingsReview bool) string {
-	if settingsReview {
-		return fmt.Sprintf("exception review %q is past its review date %s", subject, reviewAfter)
-	}
-	return fmt.Sprintf("exception pattern %q is past its review date %s", subject, reviewAfter)
 }

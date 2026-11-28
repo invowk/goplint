@@ -1,12 +1,12 @@
 # goplint Current Semantics
 
-This document is the implementation-current semantic reference for Invowk's
-analyzer. The executable catalog and tests remain authoritative
-when prose and code disagree.
+This document is the implementation-current semantic reference for `goplint`.
+The executable catalog and test suites remain authoritative when prose and code
+disagree.
 
 ## Analysis families
 
-goplint registers every diagnostic category as one of three families:
+`goplint` registers every diagnostic category as one of three families:
 
 1. Structural checks inspect Go syntax and type information. They cover bare
    primitives, value-type methods, constructors, functional options,
@@ -21,12 +21,9 @@ goplint registers every diagnostic category as one of three families:
 [`spec/semantic-rules.v1.json`](../../spec/semantic-rules.v1.json)
 mirrors the canonical Go category registry with every category, family, and
 oracle strategy. Each owner is a typed traversal or post-traversal callback
-used by the real analyzer. Catalog validation and the machine-readable census
-reject administrative-only owners, duplicate or stale categories, incompatible
-or missing oracles, and missing required evidence layers. The separate typed
-evidence registry binds every exact category/layer pair to an executable TestID
-and expected observation; credit comes from emitted execution observations,
-not symbol names or artifact markers.
+used by the real analyzer. Catalog validation and `goplint` tests reject
+unregistered owners, duplicate or stale categories, and incompatible or missing
+oracles.
 
 ## Canonical protocol domain
 
@@ -110,17 +107,21 @@ has no unconditional bypass: its call-to-return edge must model every relevant
 effect. An unresolved call becomes inconclusive only when its effect can change
 a tracked obligation.
 
-The centralized `mayReturn` contract recognizes compiler/CFG behavior and
+The centralized `callMayReturn` contract recognizes compiler/CFG behavior and
 modeled terminal calls, including `panic`, `os.Exit`, `runtime.Goexit`,
 `log.Fatal`, `log.Fatalf`, and `log.Fatalln`, plus soundly resolved aliases.
-Unknown calls remain conservatively returning.
+Unknown calls remain conservatively returning. Calls to `panic` under a live
+outer `defer` that calls `recover` are modeled as terminating to the CFG exit
+so post-panic statements are not explored as normal fallthrough while the
+recovery/deferred path stays modeled.
 
 ## Checked feasibility and refinement
 
 Candidate witnesses are checked using the finite fragment in
 [`ssa-constraints.md`](../../spec/ssa-constraints.md):
-SSA-versioned nil, boolean, string, and integer equality or inequality atoms,
-with normalized negation, conjunction, and disjunction.
+SSA-versioned nil, boolean, string, and integer equality or inequality atoms
+(plus ordered integer comparisons), with normalized negation, conjunction, and
+disjunction.
 
 The decision procedure emits normalized contradiction evidence for UNSAT.
 A separate checker must accept that evidence before a witness is discharged.
@@ -158,58 +159,29 @@ for definite policy findings.
 
 ## Verification contract
 
-`make check-goplint-soundness` conservatively routes changes to the `consumer`,
-`semantic`, or `complete` aggregate profile. The explicit semantic target is
-the causal analyzer-soundness gate. A reviewed machine-readable manifest
-declares exact command vectors, required bound reports, and minimum nonzero
-populations. The runner rejects missing, skipped, stale, duplicate, empty,
-forged, or successful no-op subgates. The semantic profile runs:
+`make check-goplint-soundness` executes six non-overlapping soundness gates:
 
-- real-analyzer production integration and historical counterexamples;
-- alternate-production-authority absence checks;
-- the total semantic catalog and behavioral boundary oracles;
-- the bounded independent protocol interpreter as supporting solver-core evidence;
-- the required generated-Go end-to-end comparison through extraction,
-  propagation, aggregation, and diagnostics;
-- committed fuzz-seed replay;
-- constraint/evidence/refinement checks;
-- real package/file/map/worklist/schedule deterministic output checks;
-- the causal zero-survivor targeted mutation profile, whose v2 manifest binds
-  each mutant to exact changed stages, source anchors and hashes, selected root
-  tests, and expected assertion-level semantic mismatches;
-- race/repeat and blocking full-repository scans;
-- separate reference-component and full generated-analyzer performance
-  thresholds plus aggregate-gate self-validation.
+1. `test-race`: runs `go test -race -count=1 -timeout=20m ./...` across every
+   module package (covering unit, integration, production-boundary,
+   counterexample, semantic-spec, oracle, fuzz-seed, refinement, and
+   cross-package summary tests).
+2. `check-goplint-protocol-oracle-scheduled`: runs the strict-superset
+   manifest-derived generated-Go oracle (`TestProtocolOracleScheduledGeneratedGo`).
+3. `check-goplint-determinism`: runs determinism evidence and 5x repeated-run
+   package/file/worklist/schedule checks (`scripts/check-protocol-determinism.sh`).
+4. `check-goplint-targeted-mutation`: executes `cmd/targeted-mutation` against
+   `testdata/mutation/profiles/blocking-v2.json`, requiring every mutant to be
+   causally killed by its declared structured assertion-level mismatch after
+   clean pre/post controls and source restoration.
+5. `check-goplint-dogfood`: builds `./bin/goplint` and runs `cmd/repository-audit`
+   once in `produce` mode and verifies `baseline`, `exceptions`, and
+   `review-dates` against that shared canonical scan.
+6. `check-goplint-benchmarks`: runs `scripts/check-cfg-bench-thresholds.sh`
+   under `bench/thresholds.toml` (five samples for solver/analyzer benchmarks
+   and repository full scan).
 
-The scheduled oracle enumerates a manifest-derived strict superset of the semantic
-cases and compares every generated program with the production analyzer in a
-blocking sharded workflow.
-
-Mutation execution is causal rather than test-name based. The runner requires
-clean pre-controls, an exact source transformation, successful compilation,
-the declared structured mismatch with its full subtest and assertion ID, a
-repeatable identical mismatch, exact restoration, and clean post-controls.
-Setup failures, unrelated assertions, panic, timeout, compilation failure, and
-environment failures are invalid outcomes. Mutation-layer evidence receives
-only the canonical union of `changed_stages` declared by mutants mapped to that
-category.
-
-A soundness completion claim additionally requires a retained exact-tree proof.
-The recorder uses a temporary Git index to assemble the reviewed path selection
-on its base commit, first checks that every tracked or non-ignored untracked
-change is selected or has a sorted, justified reviewed exclusion, executes the
-semantic profile in that synthetic tree, and binds the tree, per-path complete-diff
-census, tools, inputs, all three dependency-ordered task ledgers, commands,
-observations, populations, and causal mutation sequence. Stale exclusions,
-silent omissions, partial predecessor state, or reordered change ledgers are
-blocking. `make check-goplint-clean-tree-evidence` replays and verifies that
-record without modifying the caller's real index or worktree.
-`make check-goplint-soundness-complete` adds this freshness verifier. Record
-generation uses semantic rather than complete to avoid a recursive dependency.
-
-CI additionally runs nested-module tests with the race detector, baseline and
-exception governance, and a blocking canonical full-repository scan. See the
-[evidence index](./evidence-index.md) for exact files and commands.
+See [`soundness-gate-execution.md`](./soundness-gate-execution.md) and
+[`evidence-index.md`](./evidence-index.md) for exact targets and proof surfaces.
 
 ## Resource boundary
 

@@ -167,8 +167,8 @@ func inspectFuncDecl(pass *analysis.Pass, fn *ast.FuncDecl, cfg *ExceptionConfig
 
 	// Check return types — skip for render functions (display output),
 	// and for well-known interface methods (String, Error, GoString,
-	// MarshalText) whose return types are dictated by the interface contract.
-	if fn.Type.Results != nil && !isRender && !isInterfaceMethodReturn(fn) && !contractMethod {
+	// MarshalText, etc.) whose signatures are dictated by interface contracts.
+	if fn.Type.Results != nil && !isRender && !contractMethod {
 		inspectReturnTypes(pass, fn.Type.Results, funcName, cfg, bl)
 	}
 }
@@ -307,69 +307,6 @@ func primitiveFindingTypeName(fieldType types.Type, cfg *ExceptionConfig) (strin
 		return "", false
 	}
 	return typeName, true
-}
-
-// isInterfaceMethodReturn returns true if the function is a method whose
-// return type is dictated by a well-known interface contract and whose
-// signature matches that contract. These methods MUST return specific types
-// by the interface definition and cannot use named types.
-//
-// Skipped patterns (name + matching signature):
-//   - String() string (fmt.Stringer) — 0 params, 1 result
-//   - Error() string (error interface) — 0 params, 1 result
-//   - GoString() string (fmt.GoStringer) — 0 params, 1 result
-//   - MarshalText() ([]byte, error) (encoding.TextMarshaler) — 0 params, 2 results
-//   - MarshalBinary() ([]byte, error) (encoding.BinaryMarshaler) — 0 params, 2 results
-//   - MarshalJSON() ([]byte, error) (json.Marshaler) — 0 params, 2 results
-func isInterfaceMethodReturn(fn *ast.FuncDecl) bool {
-	if fn.Recv == nil || fn.Type == nil {
-		return false
-	}
-
-	params := fn.Type.Params
-	results := fn.Type.Results
-
-	// All recognized interface methods have zero parameters.
-	if params != nil && countParams(params) != 0 {
-		return false
-	}
-
-	switch fn.Name.Name {
-	case "String", "Error", "GoString":
-		// Expected: () string — zero params, one string result.
-		if results == nil || len(results.List) != 1 {
-			return false
-		}
-		// Verify the return type is the string identifier, not just any
-		// single-result method. Without this, String() int would be
-		// incorrectly treated as fmt.Stringer and its return suppressed.
-		ident, ok := results.List[0].Type.(*ast.Ident)
-		return ok && ident.Name == "string"
-	case "MarshalText", "MarshalBinary", "MarshalJSON":
-		// Expected: () ([]byte, error) — zero params, two results.
-		return hasByteSliceErrorResults(results)
-	default:
-		return false
-	}
-}
-
-// hasByteSliceErrorResults reports whether results is exactly ([]byte, error).
-func hasByteSliceErrorResults(results *ast.FieldList) bool {
-	if results == nil || len(results.List) != 2 {
-		return false
-	}
-	// Verify first result is []byte (array type with nil len = slice).
-	arr, ok := results.List[0].Type.(*ast.ArrayType)
-	if !ok || arr.Len != nil {
-		return false
-	}
-	elemIdent, ok := arr.Elt.(*ast.Ident)
-	if !ok || elemIdent.Name != "byte" {
-		return false
-	}
-	// Verify second result is error.
-	errIdent, ok := results.List[1].Type.(*ast.Ident)
-	return ok && errIdent.Name == "error"
 }
 
 // receiverTypeName extracts the type name from a method receiver expression.

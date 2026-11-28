@@ -50,7 +50,7 @@ type MarshalerType struct{}
 func (m MarshalerType) MarshalText() ([]byte, error) { return nil, nil } // no diagnostic
 
 // StringFunc is a top-level function named String WITHOUT a receiver.
-// It is NOT exempt because isInterfaceMethodReturn requires a receiver.
+// It is NOT exempt because isKnownInterfaceContractMethod requires a receiver.
 func StringFunc() string { return "" } // want `return value of edgecases\.StringFunc uses primitive type string`
 
 // WrongStringerReturn has a String() method returning int — NOT fmt.Stringer.
