@@ -535,17 +535,27 @@ func buildProtocolSummaryFact(packagePath, functionName string, fn *ssa.Function
 	interner := newProtocolIdentityInterner()
 	for _, invocation := range collectProtocolValidationInvocations(fn, interner) {
 		for resultSlot := range fn.Signature.Results().Len() {
-			if !protocolFunctionAlwaysReturnsValueFromSlot(fn, invocation.Result, resultSlot) {
-				continue
-			}
-			if targetKind, targetSlot, ok := protocolSummaryInputSlot(fn, invocation.Receiver); ok {
+			directError := protocolFunctionAlwaysReturnsValueFromSlot(fn, invocation.Result, resultSlot)
+			if targetKind, targetSlot, ok := protocolSummaryInputSlot(fn, invocation.Receiver); ok && directError {
 				fact.Effects = append(fact.Effects, newProtocolSummaryEffect(targetKind, targetSlot, resultSlot))
 			}
 			for targetSlot := range fn.Signature.Results().Len() {
-				if targetSlot == resultSlot || !protocolFunctionAlwaysReturnsValueFromSlot(fn, invocation.Receiver, targetSlot) {
+				if targetSlot == resultSlot {
 					continue
 				}
-				fact.Effects = append(fact.Effects, newProtocolSummaryEffect(protocolSummaryTargetResult, targetSlot, resultSlot))
+				if directError && protocolFunctionAlwaysReturnsValueFromSlot(fn, invocation.Receiver, targetSlot) {
+					fact.Effects = appendUniqueProtocolSummaryEffect(
+						fact.Effects,
+						newProtocolSummaryEffect(protocolSummaryTargetResult, targetSlot, resultSlot),
+					)
+					continue
+				}
+				if protocolFunctionValidatesResultConditionally(fn, invocation, targetSlot, resultSlot) {
+					fact.Effects = appendUniqueProtocolSummaryEffect(
+						fact.Effects,
+						newProtocolSummaryEffect(protocolSummaryTargetResult, targetSlot, resultSlot),
+					)
+				}
 			}
 		}
 	}
@@ -656,6 +666,20 @@ func protocolValueDerivedFrom(candidate, source ssa.Value, seen map[ssa.Value]bo
 		return protocolValueDerivedFrom(typed.X, source, seen)
 	case *ssa.MakeInterface:
 		return protocolValueDerivedFrom(typed.X, source, seen)
+	case *ssa.Call:
+		if callee := typed.Call.StaticCallee(); callee != nil && callee.Pkg != nil && callee.Pkg.Pkg != nil {
+			pkgPath := callee.Pkg.Pkg.Path()
+			if (pkgPath == "fmt" && callee.Name() == "Errorf") ||
+				(pkgPath == "errors" && callee.Name() == "Join") {
+				for _, arg := range typed.Call.Args {
+					if protocolValueDerivedFrom(arg, source, maps.Clone(seen)) ||
+						protocolSSASliceContainsDerivedValue(arg, source, seen) {
+						return true
+					}
+				}
+			}
+		}
+		return false
 	default:
 		return false
 	}

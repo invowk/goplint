@@ -107,11 +107,16 @@ func constructorSSAErrorResultAtReturn(
 func constructorStaticSSAErrorResult(
 	value ssa.Value,
 	seen map[ssa.Value]bool,
+	seenFuncs ...map[*ssa.Function]bool,
 ) protocolErrorResult {
 	if value == nil || seen[value] {
 		return protocolErrorResultUnknown
 	}
 	seen[value] = true
+	var visitedFuncs map[*ssa.Function]bool
+	if len(seenFuncs) > 0 {
+		visitedFuncs = seenFuncs[0]
+	}
 	switch typed := value.(type) {
 	case *ssa.Const:
 		if typed.IsNil() {
@@ -119,15 +124,18 @@ func constructorStaticSSAErrorResult(
 		}
 		return protocolErrorResultUnknown
 	case *ssa.MakeInterface:
+		if constant, ok := typed.X.(*ssa.Const); ok && constant.IsNil() {
+			return protocolErrorResultUnknown
+		}
 		return protocolErrorResultNonNil
 	case *ssa.ChangeInterface:
-		return constructorStaticSSAErrorResult(typed.X, seen)
+		return constructorStaticSSAErrorResult(typed.X, seen, visitedFuncs)
 	case *ssa.ChangeType:
-		return constructorStaticSSAErrorResult(typed.X, seen)
+		return constructorStaticSSAErrorResult(typed.X, seen, visitedFuncs)
 	case *ssa.Phi:
 		result := protocolErrorResultUnknown
 		for _, edge := range typed.Edges {
-			edgeResult := constructorStaticSSAErrorResult(edge, maps.Clone(seen))
+			edgeResult := constructorStaticSSAErrorResult(edge, maps.Clone(seen), visitedFuncs)
 			if edgeResult == protocolErrorResultUnknown {
 				return protocolErrorResultUnknown
 			}
@@ -137,14 +145,25 @@ func constructorStaticSSAErrorResult(
 			result = edgeResult
 		}
 		return result
+	case *ssa.UnOp:
+		if typed.Op == token.MUL {
+			if global, ok := typed.X.(*ssa.Global); ok && sentinelGlobalGuaranteedNonNil(global, visitedFuncs) {
+				return protocolErrorResultNonNil
+			}
+		}
+		return protocolErrorResultUnknown
 	case *ssa.Call:
-		return constructorKnownCallErrorResult(typed.Common())
+		return constructorKnownCallErrorResult(typed.Parent(), typed.Common(), visitedFuncs)
 	default:
 		return protocolErrorResultUnknown
 	}
 }
 
-func constructorKnownCallErrorResult(common *ssa.CallCommon) protocolErrorResult {
+func constructorKnownCallErrorResult(
+	callerFunc *ssa.Function,
+	common *ssa.CallCommon,
+	seenFuncs map[*ssa.Function]bool,
+) protocolErrorResult {
 	if common == nil {
 		return protocolErrorResultUnknown
 	}
@@ -160,7 +179,186 @@ func constructorKnownCallErrorResult(common *ssa.CallCommon) protocolErrorResult
 		function.Pkg().Path() == "fmt" && function.Name() == "Errorf" {
 		return protocolErrorResultNonNil
 	}
+	if len(callee.Blocks) == 0 || callee.Signature == nil || callee.Signature.Results() == nil {
+		return protocolErrorResultUnknown
+	}
+	if callerFunc == nil || callerFunc.Pkg != callee.Pkg {
+		return protocolErrorResultUnknown
+	}
+	if seenFuncs == nil {
+		seenFuncs = make(map[*ssa.Function]bool)
+	}
+	if seenFuncs[callee] {
+		return protocolErrorResultUnknown
+	}
+	seenFuncs[callee] = true
+	defer delete(seenFuncs, callee)
+
+	foundReturn := false
+	for _, block := range callee.Blocks {
+		for _, instr := range block.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			foundReturn = true
+			hasError := false
+			for slot, val := range ret.Results {
+				if slot >= callee.Signature.Results().Len() || !isErrorType(callee.Signature.Results().At(slot).Type()) {
+					continue
+				}
+				hasError = true
+				if constructorStaticSSAErrorResult(val, make(map[ssa.Value]bool), seenFuncs) != protocolErrorResultNonNil {
+					return protocolErrorResultUnknown
+				}
+			}
+			if !hasError {
+				return protocolErrorResultUnknown
+			}
+		}
+	}
+	if foundReturn {
+		return protocolErrorResultNonNil
+	}
 	return protocolErrorResultUnknown
+}
+
+func sentinelGlobalGuaranteedNonNil(global *ssa.Global, seenFuncs map[*ssa.Function]bool) bool {
+	if global == nil || global.Pkg == nil || !isErrorType(derefPointerType(global.Type())) {
+		return false
+	}
+	if (global.Object() != nil && global.Object().Exported()) || ast.IsExported(global.Name()) {
+		return false
+	}
+	initFn := global.Pkg.Func("init")
+	if initFn == nil {
+		return false
+	}
+	var initStore *ssa.Store
+	var rands [8]*ssa.Value
+	for _, fn := range collectSSAPackageFunctions(global.Pkg) {
+		for _, block := range fn.Blocks {
+			if block == nil {
+				continue
+			}
+			for _, instr := range block.Instrs {
+				if _, isDebug := instr.(*ssa.DebugRef); isDebug {
+					continue
+				}
+				usesGlobal := false
+				for _, randPtr := range instr.Operands(rands[:0]) {
+					if randPtr != nil && *randPtr == global {
+						usesGlobal = true
+						break
+					}
+				}
+				if !usesGlobal {
+					continue
+				}
+				switch typedRef := instr.(type) {
+				case *ssa.UnOp:
+					if typedRef.Op != token.MUL || typedRef.X != global {
+						return false
+					}
+				case *ssa.Store:
+					if typedRef.Addr != global || typedRef.Val == global || fn != initFn || initStore != nil {
+						return false
+					}
+					initStore = typedRef
+				default:
+					return false
+				}
+			}
+		}
+	}
+	if initStore == nil || !ssaInitStoreRunsBeforeReturn(initFn, initStore.Block()) {
+		return false
+	}
+	return constructorStaticSSAErrorResult(initStore.Val, make(map[ssa.Value]bool), seenFuncs) == protocolErrorResultNonNil
+}
+
+func collectSSAPackageFunctions(pkg *ssa.Package) []*ssa.Function {
+	if pkg == nil {
+		return nil
+	}
+	seen := make(map[*ssa.Function]bool)
+	var funcs []*ssa.Function
+	var visit func(fn *ssa.Function)
+	visit = func(fn *ssa.Function) {
+		if fn == nil || seen[fn] {
+			return
+		}
+		seen[fn] = true
+		funcs = append(funcs, fn)
+		for _, anon := range fn.AnonFuncs {
+			visit(anon)
+		}
+	}
+	for _, member := range pkg.Members {
+		switch typed := member.(type) {
+		case *ssa.Function:
+			visit(typed)
+		case *ssa.Type:
+			if pkg.Prog == nil {
+				continue
+			}
+			for _, mset := range []*types.MethodSet{
+				pkg.Prog.MethodSets.MethodSet(typed.Type()),
+				pkg.Prog.MethodSets.MethodSet(types.NewPointer(typed.Type())),
+			} {
+				for sel := range mset.Methods() {
+					if fnObj, ok := sel.Obj().(*types.Func); ok {
+						visit(pkg.Prog.FuncValue(fnObj))
+					}
+				}
+			}
+		}
+	}
+	if initFn := pkg.Func("init"); initFn != nil {
+		visit(initFn)
+	}
+	return funcs
+}
+
+func ssaInitStoreRunsBeforeReturn(initFn *ssa.Function, storeBlock *ssa.BasicBlock) bool {
+	if initFn == nil || storeBlock == nil || len(initFn.Blocks) == 0 {
+		return false
+	}
+	startBlock := initFn.Blocks[0]
+	// go/ssa's generated init() begins with `if *init$guard { return } else { body }`.
+	if len(startBlock.Instrs) > 0 {
+		if br, ok := startBlock.Instrs[len(startBlock.Instrs)-1].(*ssa.If); ok && len(startBlock.Succs) == 2 {
+			if load, ok := br.Cond.(*ssa.UnOp); ok && load.Op == token.MUL {
+				if g, ok := load.X.(*ssa.Global); ok && g.Name() == "init$guard" {
+					startBlock = startBlock.Succs[1]
+				}
+			}
+		}
+	}
+	seen := map[*ssa.BasicBlock]bool{storeBlock: true}
+	queue := []*ssa.BasicBlock{startBlock}
+	for len(queue) > 0 {
+		block := queue[0]
+		queue = queue[1:]
+		if block == nil || seen[block] {
+			continue
+		}
+		seen[block] = true
+		for _, instr := range block.Instrs {
+			if _, ok := instr.(*ssa.Return); ok {
+				return false
+			}
+		}
+		queue = append(queue, block.Succs...)
+	}
+	return true
+}
+
+func derefPointerType(typ types.Type) types.Type {
+	if ptr, ok := types.Unalias(typ).(*types.Pointer); ok {
+		return ptr.Elem()
+	}
+	return typ
 }
 
 func buildConstructorSSAIdentityModel(

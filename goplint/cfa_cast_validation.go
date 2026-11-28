@@ -61,7 +61,7 @@ func inspectUnvalidatedCastsCFA(
 
 	// Collect casts for this procedure only. Every closure is routed exactly
 	// once from the package-wide protocol procedure inventory.
-	assignedCasts, unassignedCasts, closureCalls, _ := collectCFACasts(
+	assignedCasts, unassignedCasts, closureCalls, rawMethodCalls := collectCFACasts(
 		pass, fn.Body, parentMap,
 		func(*ast.FuncLit, int) {},
 	)
@@ -82,7 +82,7 @@ func inspectUnvalidatedCastsCFA(
 	if len(assignedCasts) > 0 {
 		pathSyncLits = collectSynchronousClosureLits(fn.Body)
 		pathSyncCalls = collectSynchronousClosureVarCalls(closureCalls)
-		methodValueCalls := collectMethodValueValidateCalls(pass, fn.Body)
+		methodValueCalls := collectMethodValueValidateCallSet(rawMethodCalls)
 		calleeValidatedCalls := collectCalleeValidatedCalls(
 			pass,
 			fn.Body,

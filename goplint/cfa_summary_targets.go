@@ -47,11 +47,11 @@ func targetMutationSummaryEffect(
 func writesThroughTarget(pass *analysis.Pass, expression ast.Expr, target castTarget) bool {
 	switch typed := stripParens(expression).(type) {
 	case *ast.StarExpr:
-		return target.matchesExpr(pass, typed.X)
+		return target.matchesExpr(pass, typed.X) || writesThroughTarget(pass, typed.X, target)
 	case *ast.SelectorExpr:
-		return target.matchesExpr(pass, typed.X)
+		return target.matchesExpr(pass, typed.X) || writesThroughTarget(pass, typed.X, target)
 	case *ast.IndexExpr:
-		return target.matchesExpr(pass, typed.X)
+		return target.matchesExpr(pass, typed.X) || writesThroughTarget(pass, typed.X, target)
 	default:
 		return false
 	}

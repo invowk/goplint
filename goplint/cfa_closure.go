@@ -57,7 +57,7 @@ func inspectClosureCastsCFA(
 
 	// Collect casts for this procedure only. Nested closures are routed exactly
 	// once from the package-wide protocol procedure inventory.
-	assignedCasts, unassignedCasts, closureCalls, _ := collectCFACasts(
+	assignedCasts, unassignedCasts, closureCalls, rawMethodCalls := collectCFACasts(
 		pass, lit.Body, parentMap,
 		func(*ast.FuncLit, int) {},
 	)
@@ -78,7 +78,7 @@ func inspectClosureCastsCFA(
 	if len(assignedCasts) > 0 {
 		pathSyncLits = collectSynchronousClosureLits(lit.Body)
 		pathSyncCalls = collectSynchronousClosureVarCalls(closureCalls)
-		methodValueCalls := collectMethodValueValidateCalls(pass, lit.Body)
+		methodValueCalls := collectMethodValueValidateCallSet(rawMethodCalls)
 		calleeValidatedCalls := collectCalleeValidatedCalls(
 			pass,
 			lit.Body,

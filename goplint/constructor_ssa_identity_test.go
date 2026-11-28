@@ -411,3 +411,67 @@ func NewPartial(validate bool) (*Partial, error) {
 		})
 	}
 }
+
+func TestSentinelGlobalGuaranteedNonNil(t *testing.T) {
+	t.Parallel()
+
+	const source = `package probe
+import "errors"
+var condInitFlag bool
+var ErrExported = errors.New("exported mutable")
+var errConditional error
+var errLocalUnconditional = errors.New("local sentinel")
+func init() {
+	if condInitFlag {
+		errConditional = errors.New("maybe nil")
+	}
+}
+func CheckLocal() error { return errLocalUnconditional }
+func CheckCond() error { return errConditional }
+func CheckExported() error { return ErrExported }
+`
+	pass, file := buildTypedPassFromSource(t, source)
+	ssaRes := buildSSAForPass(pass)
+	_ = file
+	pkg := ssaRes.Pkg
+	if pkg == nil {
+		t.Fatal("nil ssa package")
+	}
+	check := func(name string, want bool) {
+		t.Helper()
+		fn := pkg.Func(name)
+		if fn == nil {
+			t.Fatalf("missing func %s", name)
+		}
+		var retVal ssa.Value
+		for _, b := range fn.Blocks {
+			for _, ins := range b.Instrs {
+				if ret, ok := ins.(*ssa.Return); ok && len(ret.Results) == 1 {
+					retVal = ret.Results[0]
+				}
+			}
+		}
+		res := constructorStaticSSAErrorResult(retVal, make(map[ssa.Value]bool))
+		got := res == protocolErrorResultNonNil
+		if got != want {
+			var refs []string
+			if load, ok := retVal.(*ssa.UnOp); ok {
+				if g, ok := load.X.(*ssa.Global); ok && g.Referrers() != nil {
+					for _, r := range *g.Referrers() {
+						refs = append(refs, fmt.Sprintf("%T(%v in %v/%v)", r, r, r.Parent(), r.Block()))
+					}
+				}
+			}
+			var initBlocks []string
+			if initFn := pkg.Func("init"); initFn != nil {
+				for _, b := range initFn.Blocks {
+					initBlocks = append(initBlocks, fmt.Sprintf("b%d succs=%v instrs=%d", b.Index, b.Succs, len(b.Instrs)))
+				}
+			}
+			t.Fatalf("%s: got nonNil=%v (res=%v), want %v; refs=%v init=%v", name, got, res, want, refs, initBlocks)
+		}
+	}
+	check("CheckLocal", true)
+	check("CheckCond", false)
+	check("CheckExported", false)
+}

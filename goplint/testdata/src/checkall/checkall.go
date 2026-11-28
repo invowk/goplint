@@ -151,7 +151,7 @@ type ValidatedThing struct {
 
 func (v *ValidatedThing) Validate() error { return v.val.Validate() }
 
-func NewValidatedThing(s string) (*ValidatedThing, error) { // want `parameter "s" of checkall\.NewValidatedThing uses primitive type string`
+func NewValidatedThing(s string) (*ValidatedThing, error) { // want NewValidatedThing:"protocol-summary:v5:checkall:checkall.NewValidatedThing:1" `parameter "s" of checkall\.NewValidatedThing uses primitive type string`
 	vt := &ValidatedThing{val: Mode(s)} // want `type conversion to Mode from non-constant without Validate\(\) check`
 	if err := vt.Validate(); err != nil {
 		return nil, err

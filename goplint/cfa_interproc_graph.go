@@ -340,7 +340,8 @@ func appendInterprocProcedureGraph(
 		summary.building = false
 	}()
 
-	cfg := buildProtocolCFG(pass, procedure.Body, noReturnCalls.ssa)
+	procNoReturnCalls := newNoReturnCallResolver(pass, procedure.Body, noReturnCalls.ssa)
+	cfg := buildProtocolCFG(pass, procedure.Body, procNoReturnCalls.ssa)
 	if cfg == nil || len(cfg.Blocks) == 0 {
 		return interprocFunctionSummary{}, false
 	}
@@ -379,7 +380,7 @@ func appendInterprocProcedureGraph(
 	var exits []interprocNodeID
 	if returns, known := mayReturn[funcKey]; !known || returns {
 		exits = interprocFunctionCFGExits(
-			pass, funcKey, procedure.Function, cfg.Blocks, blockEntryNode, noReturnCalls, graph.callEventIndex,
+			pass, funcKey, procedure.Function, cfg.Blocks, blockEntryNode, procNoReturnCalls, graph.callEventIndex,
 		)
 	}
 	summary.entry = entry
@@ -429,7 +430,7 @@ func appendInterprocProcedureGraph(
 					graph,
 					cache,
 					mayReturn,
-					noReturnCalls,
+					procNoReturnCalls,
 					predicateValues,
 				)
 				if !returns {
@@ -492,7 +493,20 @@ func appendInterprocCallEvent(
 		return true
 	}
 	if protocolCallIsBuiltin(event) {
-		if event.Builtin == "panic" || !callMayReturn(pass, event.Call, noReturnCalls) {
+		if event.Builtin == "panic" {
+			if noReturnCalls.hasDeferredRecover {
+				if graph.terminalCFGNodes == nil {
+					graph.terminalCFGNodes = make(map[string]bool)
+				}
+				graph.terminalCFGNodes[callNode.Key()] = true
+				graph.functionExitNodes[callNode.Key()] = true
+				return false
+			}
+			graph.nonReturningNodes[callNode.Key()] = true
+			return false
+		}
+		builtinReturns := callMayReturn(pass, event.Call, noReturnCalls)
+		if !builtinReturns {
 			graph.nonReturningNodes[callNode.Key()] = true
 			return false
 		}
@@ -667,12 +681,13 @@ func protocolFunctionHasReturningPath(
 	if pass == nil || fn == nil || fn.Body == nil {
 		return false
 	}
+	fnNoReturnCalls := newNoReturnCallResolver(pass, fn.Body, noReturnCalls.ssa)
 	callReturns := func(call *ast.CallExpr) bool {
-		if !callMayReturn(pass, call, noReturnCalls) {
+		if !callMayReturn(pass, call, fnNoReturnCalls) {
 			return false
 		}
 		if object := calledFunctionObject(pass, call); object != nil {
-			if callee := findFuncDeclForObjectWithSSA(pass, noReturnCalls.ssa, object); callee != nil {
+			if callee := findFuncDeclForObjectWithSSA(pass, fnNoReturnCalls.ssa, object); callee != nil {
 				return mayReturn[interprocFunctionKey(pass, callee)]
 			}
 		}
@@ -686,6 +701,10 @@ func protocolFunctionHasReturningPath(
 		returns := true
 		for _, call := range protocolOrderedCallsInNode(block.Nodes[len(block.Nodes)-1]) {
 			if !callReturns(call) {
+				if isRecoveredPanicCall(pass, call, fnNoReturnCalls) {
+					returns = true
+					break
+				}
 				returns = false
 				break
 			}
@@ -730,6 +749,11 @@ func interprocFunctionCFGExits(
 			events := callEvents.eventsForProcedureNode(pass, funcKey, caller, block.Nodes[lastIndex])
 			for ordinal, event := range events {
 				if event.Phase == protocolCallEventSync && !callMayReturn(pass, event.Call, noReturnCalls) {
+					if event.Builtin == "panic" && noReturnCalls.hasDeferredRecover {
+						kind = interprocNodeKindCall
+						callOrdinal = ordinal
+						break
+					}
 					nonReturning = true
 					break
 				}

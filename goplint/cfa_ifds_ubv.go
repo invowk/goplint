@@ -213,9 +213,19 @@ func (s interprocSolver) evaluateUBVCrossBlockIFDS(input interprocUBVCrossBlockI
 			}
 			return nodeID.Kind == interprocNodeKindReturn && len(graph.outgoing(nodeID)) == 0
 		},
-		func(nodeID interprocNodeID, node ast.Node, _ protocolAbstractState) bool {
+		func(nodeID interprocNodeID, node ast.Node, state protocolAbstractState) bool {
 			if nodeID.FuncKey != start.FuncKey || nodeID.Kind != interprocNodeKindCall {
 				return false
+			}
+			if state.validationProven() {
+				if call, ok := node.(*ast.CallExpr); ok && isKnownReadOnlyStdlibCall(s.pass, call) {
+					return false
+				}
+			}
+			if state.Result == protocolErrorResultNonNil {
+				if call, ok := node.(*ast.CallExpr); ok && isAutoSkipCall(s.pass, call) {
+					return false
+				}
 			}
 			if validationProgram.nodeHasTargetInvocation(s.pass, node, input.Target) {
 				return false

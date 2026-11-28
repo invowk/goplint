@@ -259,6 +259,9 @@ func (program protocolValidationProgram) returnPropagatesTargetValidationError(
 	if ret == nil || program.ssaValues.empty() {
 		return false
 	}
+	if len(ret.Results) == 0 {
+		return program.nakedReturnPropagatesTargetValidationError(pass, ret, target)
+	}
 	for _, resultExpression := range ret.Results {
 		if pass == nil || pass.TypesInfo == nil || !isErrorType(pass.TypesInfo.TypeOf(resultExpression)) {
 			continue
@@ -274,6 +277,59 @@ func (program protocolValidationProgram) returnPropagatesTargetValidationError(
 				}
 				if protocolValueDerivedFrom(returnedValue, invocation.Result, make(map[ssa.Value]bool)) {
 					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (program protocolValidationProgram) nakedReturnPropagatesTargetValidationError(
+	pass *analysis.Pass,
+	ret *ast.ReturnStmt,
+	target castTarget,
+) bool {
+	if pass == nil || ret == nil || !ret.Pos().IsValid() {
+		return false
+	}
+	for _, invocations := range program.invocationsByCall {
+		for _, invocation := range invocations {
+			if protocolInvocationTargetResolution(pass, target, invocation) != protocolAliasMust {
+				continue
+			}
+			if invocation.Call == nil || invocation.Call.Parent() == nil {
+				continue
+			}
+			fn := invocation.Call.Parent()
+			if fn.Signature == nil || fn.Signature.Results() == nil {
+				continue
+			}
+			for _, block := range fn.Blocks {
+				for _, instr := range block.Instrs {
+					ssaRet, ok := instr.(*ssa.Return)
+					if !ok || ssaRet.Pos() != ret.Pos() {
+						continue
+					}
+					leaksTarget := false
+					propagatesErr := false
+					for slot, resVal := range ssaRet.Results {
+						if slot >= fn.Signature.Results().Len() {
+							continue
+						}
+						resType := fn.Signature.Results().At(slot).Type()
+						if isErrorType(resType) {
+							if protocolSSANamedReturnDerivedFrom(resVal, invocation.Result, ssaRet) {
+								propagatesErr = true
+							}
+							continue
+						}
+						if protocolSSANamedReturnMayLeak(resVal, invocation.Receiver) {
+							leaksTarget = true
+						}
+					}
+					if propagatesErr && !leaksTarget {
+						return true
+					}
 				}
 			}
 		}
@@ -537,7 +593,7 @@ func (program protocolValidationProgram) edgeResultFacts(edge interprocEdge) []p
 	var effects []protocolValidationEdgeEffect
 	for _, provenance := range edge.PredicateProvenance {
 		formula := cfgSSAFormulaFromPredicateProvenance(provenance)
-		if formula.unsupported {
+		if len(formula.alternatives) == 0 {
 			continue
 		}
 		resultKeys := make([]string, 0, len(program.invocationsByResult))
@@ -567,7 +623,7 @@ func protocolResultProvenByFormula(
 	formula cfgSSAConstraintFormula,
 	resultKey string,
 ) (protocolErrorResult, bool) {
-	if formula.unsupported || len(formula.alternatives) == 0 || resultKey == "" {
+	if len(formula.alternatives) == 0 || resultKey == "" {
 		return protocolErrorResultUnknown, false
 	}
 	result := protocolErrorResultUnknown
@@ -626,6 +682,7 @@ func (program protocolValidationProgram) targetEdgeTransfer(
 
 func (program protocolValidationProgram) targetFailureDischargesObligationOnEdge(
 	pass *analysis.Pass,
+	decl *ast.FuncDecl,
 	parentMap map[ast.Node]ast.Node,
 	target castTarget,
 	edge interprocEdge,
@@ -638,137 +695,128 @@ func (program protocolValidationProgram) targetFailureDischargesObligationOnEdge
 		}
 		if statement, ok := successor.(ast.Stmt); ok &&
 			protocolStatementTerminatesProcedure(statement) &&
-			!protocolStatementReferencesTarget(pass, statement, target) {
+			!protocolStatementReferencesTarget(pass, decl, statement, target) {
 			return true
 		}
-		if protocolValidationFailureDischargesObligation(pass, program.ssaRes, parentMap, target, fact.Invocation) {
+		if protocolValidationFailureDischargesObligation(pass, decl, program.ssaRes, parentMap, target, fact.Invocation) {
 			return true
 		}
 	}
 	return false
 }
 
-func protocolValidationFailureDischargesObligation(
-	pass *analysis.Pass,
-	ssaRes *ssaResult,
-	parentMap map[ast.Node]ast.Node,
-	target castTarget,
-	invocation protocolValidationInvocation,
-) bool {
-	if pass == nil || len(parentMap) == 0 || target.originExpr == nil || invocation.Call == nil {
-		return false
-	}
-	call := protocolASTCallAtPositionWithSSA(pass, ssaRes, protocolCallInstructionPosition(invocation.Call))
-	if call == nil {
-		return false
-	}
-	conditional := protocolValidationGuardForCall(call, parentMap)
-	if conditional == nil {
-		return false
-	}
-	failureUsesTrue, relationOK := protocolInvocationFailureBranch(invocation)
-	if !relationOK {
-		return false
-	}
-	failureBranch := ast.Stmt(conditional.Body)
-	if !failureUsesTrue {
-		failureBranch = conditional.Else
-	}
-	if protocolStatementTerminatesProcedure(failureBranch) &&
-		!protocolStatementReferencesTarget(pass, failureBranch, target) {
+func protocolSSANamedReturnDerivedFrom(resVal, source ssa.Value, retInstr *ssa.Return) bool {
+	if protocolValueDerivedFrom(resVal, source, make(map[ssa.Value]bool)) {
 		return true
 	}
-	block, ok := failureBranch.(*ast.BlockStmt)
-	if !ok || len(block.List) != 1 {
+	load, ok := resVal.(*ssa.UnOp)
+	if !ok || load.Op != token.MUL || retInstr == nil || retInstr.Block() == nil {
 		return false
 	}
-	branch, ok := block.List[0].(*ast.BranchStmt)
-	if !ok || branch.Tok != token.CONTINUE || branch.Label != nil {
+	alloc, ok := load.X.(*ssa.Alloc)
+	if !ok || alloc.Referrers() == nil {
 		return false
 	}
-	loopBody := protocolUnlabeledContinueLoopBody(branch, parentMap)
-	return loopBody != nil && target.originExpr.Pos() >= loopBody.Pos() && target.originExpr.End() <= loopBody.End()
-}
-
-func protocolStatementReferencesTarget(pass *analysis.Pass, statement ast.Stmt, target castTarget) bool {
-	if pass == nil || statement == nil {
-		return false
-	}
-	found := false
-	ast.Inspect(statement, func(node ast.Node) bool {
-		if found {
+	var stores []*ssa.Store
+	for _, ref := range *alloc.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.DebugRef, *ssa.UnOp:
+			if unOp, isUnOp := r.(*ssa.UnOp); isUnOp && (unOp.Op != token.MUL || unOp.X != alloc) {
+				return false
+			}
+		case *ssa.Store:
+			if r.Addr != alloc {
+				return false
+			}
+			stores = append(stores, r)
+		default:
 			return false
 		}
-		expression, ok := node.(ast.Expr)
-		if ok && target.matchesExpr(pass, expression) {
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
-}
-
-func protocolInvocationFailureBranch(invocation protocolValidationInvocation) (bool, bool) {
-	if invocation.Call == nil || invocation.Call.Parent() == nil {
-		return false, false
 	}
-	for _, effect := range collectProtocolValidationEdgeEffects(
-		invocation.Call.Parent(),
-		[]protocolValidationInvocation{invocation},
-	) {
-		if effect.Result != protocolErrorResultNonNil || effect.From == nil || len(effect.From.Succs) != 2 {
+	retBlock := retInstr.Block()
+	for _, candidate := range stores {
+		if candidate.Block() == nil || !candidate.Block().Dominates(retBlock) {
 			continue
 		}
-		return effect.To == effect.From.Succs[0], true
+		if candidate.Block() == retBlock && !ssaInstructionPrecedes(retBlock, candidate, retInstr) {
+			continue
+		}
+		if !protocolValueDerivedFrom(candidate.Val, source, make(map[ssa.Value]bool)) {
+			continue
+		}
+		overwritten := false
+		for _, other := range stores {
+			if other == candidate || other.Block() == nil {
+				continue
+			}
+			if ssaStoreMayIntervene(candidate, other, retInstr) {
+				overwritten = true
+				break
+			}
+		}
+		if !overwritten {
+			return true
+		}
 	}
-	return false, false
+	return false
 }
 
-func protocolStatementTerminatesProcedure(statement ast.Stmt) bool {
-	switch typed := statement.(type) {
-	case *ast.ReturnStmt:
+func protocolSSANamedReturnMayLeak(resVal, receiver ssa.Value) bool {
+	if protocolValueDerivedFrom(resVal, receiver, make(map[ssa.Value]bool)) {
 		return true
-	case *ast.BlockStmt:
-		return len(typed.List) > 0 && protocolStatementTerminatesProcedure(typed.List[len(typed.List)-1])
-	case *ast.IfStmt:
-		return typed.Else != nil &&
-			protocolStatementTerminatesProcedure(typed.Body) &&
-			protocolStatementTerminatesProcedure(typed.Else)
-	default:
+	}
+	load, ok := resVal.(*ssa.UnOp)
+	if !ok || load.Op != token.MUL {
 		return false
 	}
-}
-
-func protocolValidationGuardForCall(
-	call *ast.CallExpr,
-	parentMap map[ast.Node]ast.Node,
-) *ast.IfStmt {
-	for current := ast.Node(call); current != nil; current = parentMap[current] {
-		conditional, ok := current.(*ast.IfStmt)
-		if !ok || conditional.Init == nil {
-			continue
-		}
-		if isDescendantOrSelf(call, conditional.Init, parentMap) {
-			return conditional
+	alloc, ok := load.X.(*ssa.Alloc)
+	if !ok || alloc.Referrers() == nil {
+		return false
+	}
+	for _, ref := range *alloc.Referrers() {
+		switch r := ref.(type) {
+		case *ssa.DebugRef, *ssa.UnOp:
+			if unOp, isUnOp := r.(*ssa.UnOp); isUnOp && (unOp.Op != token.MUL || unOp.X != alloc) {
+				return true
+			}
+		case *ssa.Store:
+			if r.Addr != alloc || protocolValueDerivedFrom(r.Val, receiver, make(map[ssa.Value]bool)) {
+				return true
+			}
+		default:
+			return true
 		}
 	}
-	return nil
+	return false
 }
 
-func protocolUnlabeledContinueLoopBody(
-	branch *ast.BranchStmt,
-	parentMap map[ast.Node]ast.Node,
-) *ast.BlockStmt {
-	for current := parentMap[branch]; current != nil; current = parentMap[current] {
-		switch statement := current.(type) {
-		case *ast.RangeStmt:
-			return statement.Body
-		case *ast.ForStmt:
-			return statement.Body
-		case *ast.FuncLit:
-			return nil
+func ssaInstructionPrecedes(block *ssa.BasicBlock, first, second ssa.Instruction) bool {
+	if block == nil || first == nil || second == nil || first == second {
+		return false
+	}
+	for _, instr := range block.Instrs {
+		if instr == first {
+			return true
+		}
+		if instr == second {
+			return false
 		}
 	}
-	return nil
+	return false
+}
+
+func ssaStoreMayIntervene(candidate, other *ssa.Store, retInstr *ssa.Return) bool {
+	candBlock := candidate.Block()
+	otherBlock := other.Block()
+	retBlock := retInstr.Block()
+	if candBlock == nil || otherBlock == nil || retBlock == nil {
+		return true
+	}
+	if otherBlock == retBlock && !ssaInstructionPrecedes(retBlock, other, retInstr) {
+		return false
+	}
+	if otherBlock == candBlock {
+		return ssaInstructionPrecedes(candBlock, candidate, other)
+	}
+	return protocolSSABlockReaches(candBlock, otherBlock) && protocolSSABlockReaches(otherBlock, retBlock)
 }

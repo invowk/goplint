@@ -612,6 +612,10 @@ func protocolCFGHasReturningPath(pass *analysis.Pass, cfg *gocfg.CFG, noReturnCa
 		returns := true
 		for _, call := range protocolOrderedCallsInNode(block.Nodes[len(block.Nodes)-1]) {
 			if !callMayReturn(pass, call, noReturnCalls) {
+				if isRecoveredPanicCall(pass, call, noReturnCalls) {
+					returns = true
+					break
+				}
 				returns = false
 				break
 			}

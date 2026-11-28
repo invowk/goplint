@@ -4,6 +4,7 @@ package goplint
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"sync"
 
@@ -86,6 +87,27 @@ func isVarUseTargetSeenMode(
 			return false
 		}
 
+		// Unkeyed composite literal element: []CommandName{x}, Holder{x}.
+		if comp, ok := n.(*ast.CompositeLit); ok {
+			for _, elt := range comp.Elts {
+				if _, isKV := elt.(*ast.KeyValueExpr); !isKV && target.matchesExpr(pass, elt) {
+					found = true
+					return false
+				}
+			}
+			return true
+		}
+
+		// Arithmetic, string-concatenation, or bitwise expression: x + "suffix".
+		// Comparison operators (==, !=, <, ...) are excluded so pre-validate guards pass.
+		if bin, ok := n.(*ast.BinaryExpr); ok && isConsumingBinaryOp(bin.Op) {
+			if target.matchesExpr(pass, bin.X) || target.matchesExpr(pass, bin.Y) {
+				found = true
+				return false
+			}
+			return true
+		}
+
 		// Composite literal field value: SomeStruct{Field: x} or
 		// map[K]V{x: v}. Placing an unvalidated value into a
 		// struct or map field is a meaningful consumption.
@@ -131,11 +153,18 @@ func isVarUseTargetSeenMode(
 			found = true
 			return false
 		}
-		// Alias/copy assignment: y := x, var y = x, dst = f(x), etc.
-		// Any RHS consumption of target before Validate() is a use.
+		// Alias/copy assignment: y := x retains x locally without consumption,
+		// while dst = f(x), g = x, s.F = x, or compound RHS expressions consume x.
 		if assign, ok := n.(*ast.AssignStmt); ok {
-			for _, rhs := range assign.Rhs {
-				if target.matchesExpr(pass, rhs) || isVarUseTargetSeenMode(
+			for i, rhs := range assign.Rhs {
+				if target.matchesExpr(pass, rhs) {
+					if i < len(assign.Lhs) && assignmentRetainsTargetLocally(pass, assign.Lhs[i], target) {
+						continue
+					}
+					found = true
+					return false
+				}
+				if isVarUseTargetSeenMode(
 					pass, rhs, target, syncLits, syncCalls, methodCalls, seen, includeCalls,
 				) {
 					found = true
@@ -145,8 +174,15 @@ func isVarUseTargetSeenMode(
 			return true
 		}
 		if valueSpec, ok := n.(*ast.ValueSpec); ok {
-			for _, value := range valueSpec.Values {
-				if target.matchesExpr(pass, value) || isVarUseTargetSeenMode(
+			for i, value := range valueSpec.Values {
+				if target.matchesExpr(pass, value) {
+					if i < len(valueSpec.Names) && assignmentRetainsTargetLocally(pass, valueSpec.Names[i], target) {
+						continue
+					}
+					found = true
+					return false
+				}
+				if isVarUseTargetSeenMode(
 					pass, value, target, syncLits, syncCalls, methodCalls, seen, includeCalls,
 				) {
 					found = true
@@ -371,12 +407,21 @@ func isVarEscapeTargetOutcomeWithSummaryStackMode(
 		}
 		return isVarUseTargetWithoutCalls(pass, candidate, target, syncLits, syncCalls, methodCalls)
 	}
+	matchesOrMayAlias := func(expr ast.Expr) bool {
+		return target.matchesExpr(pass, expr) || target.aliasResolution(pass, expr) != protocolAliasUnknown
+	}
 	ast.Inspect(node, func(n ast.Node) bool {
 		if escaped {
 			return false
 		}
 		if lit, ok := n.(*ast.FuncLit); ok {
-			return syncLits[lit]
+			if syncLits[lit] {
+				return true
+			}
+			if lit.Body != nil && isVarUseTarget(pass, lit.Body, target, syncLits, syncCalls, methodCalls) {
+				escaped = true
+			}
+			return false
 		}
 		if _, ok := n.(*ast.CallExpr); ok && !includeCalls {
 			return false
@@ -384,13 +429,13 @@ func isVarEscapeTargetOutcomeWithSummaryStackMode(
 		switch stmt := n.(type) {
 		case *ast.ReturnStmt:
 			for _, result := range stmt.Results {
-				if target.matchesExpr(pass, result) || usesTarget(result) {
+				if matchesOrMayAlias(result) || usesTarget(result) {
 					escaped = true
 					return false
 				}
 			}
 		case *ast.SendStmt:
-			if target.matchesExpr(pass, stmt.Value) || usesTarget(stmt.Value) {
+			if matchesOrMayAlias(stmt.Value) || usesTarget(stmt.Value) {
 				escaped = true
 				return false
 			}
@@ -410,7 +455,7 @@ func isVarEscapeTargetOutcomeWithSummaryStackMode(
 			}
 		case *ast.AssignStmt:
 			for i, rhs := range stmt.Rhs {
-				if !(target.matchesExpr(pass, rhs) || usesTarget(rhs)) {
+				if !(matchesOrMayAlias(rhs) || usesTarget(rhs)) {
 					continue
 				}
 				// The original storage and a new function-local identifier retain
@@ -424,16 +469,27 @@ func isVarEscapeTargetOutcomeWithSummaryStackMode(
 				return false
 			}
 		case *ast.ValueSpec:
-			for _, value := range stmt.Values {
-				if target.matchesExpr(pass, value) || usesTarget(value) {
+			for i, value := range stmt.Values {
+				if !(matchesOrMayAlias(value) || usesTarget(value)) {
+					continue
+				}
+				if i < len(stmt.Names) && assignmentRetainsTargetLocally(pass, stmt.Names[i], target) {
+					continue
+				}
+				escaped = true
+				return false
+			}
+		case *ast.KeyValueExpr:
+			if matchesOrMayAlias(stmt.Key) || matchesOrMayAlias(stmt.Value) {
+				escaped = true
+				return false
+			}
+		case *ast.CompositeLit:
+			for _, elt := range stmt.Elts {
+				if _, isKV := elt.(*ast.KeyValueExpr); !isKV && matchesOrMayAlias(elt) {
 					escaped = true
 					return false
 				}
-			}
-		case *ast.KeyValueExpr:
-			if target.matchesExpr(pass, stmt.Key) || target.matchesExpr(pass, stmt.Value) {
-				escaped = true
-				return false
 			}
 		case *ast.CallExpr:
 			callOutcome, callReason := callUsesTargetOutcomeWithSummaryStack(pass, stmt, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, ssaResults...)
@@ -471,4 +527,14 @@ func assignmentRetainsTargetLocally(pass *analysis.Pass, lhs ast.Expr, target ca
 		return false
 	}
 	return variable.Parent() != variable.Pkg().Scope()
+}
+
+func isConsumingBinaryOp(op token.Token) bool {
+	switch op {
+	case token.ADD, token.SUB, token.MUL, token.QUO, token.REM,
+		token.AND, token.OR, token.XOR, token.SHL, token.SHR, token.AND_NOT:
+		return true
+	default:
+		return false
+	}
 }

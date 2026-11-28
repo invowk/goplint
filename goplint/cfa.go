@@ -21,7 +21,8 @@ type (
 )
 
 type noReturnCallResolver struct {
-	ssa *ssaResult
+	ssa                *ssaResult
+	hasDeferredRecover bool
 }
 
 func collectMethodValueValidateCallSet(calls []methodValueValidateCall) methodValueValidateCallSet {
@@ -234,12 +235,12 @@ func callMayReturn(pass *analysis.Pass, call *ast.CallExpr, noReturnCalls noRetu
 
 	switch fun := stripParens(call.Fun).(type) {
 	case *ast.Ident:
-		if fun.Name == "panic" {
-			return false
-		}
 		obj := objectForIdent(pass, fun)
 		if obj == nil {
 			return true
+		}
+		if builtin, ok := obj.(*types.Builtin); ok {
+			return builtin.Name() != "panic"
 		}
 		if fn, ok := obj.(*types.Func); ok {
 			return !isKnownNoReturnFunc(fn.Pkg(), fn.Name()) && !importedFunctionIsTerminal(pass, fn)
@@ -289,7 +290,109 @@ func newNoReturnCallResolver(
 	if pass == nil || pass.TypesInfo == nil || body == nil {
 		return noReturnCallResolver{}
 	}
-	return noReturnCallResolver{ssa: ssaResult}
+	return noReturnCallResolver{
+		ssa:                ssaResult,
+		hasDeferredRecover: bodyHasDeferredRecover(pass, body),
+	}
+}
+
+func bodyHasDeferredRecover(pass *analysis.Pass, body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		def, ok := n.(*ast.DeferStmt)
+		if !ok || def.Call == nil {
+			return true
+		}
+		if deferStmtCallsRecover(pass, def) {
+			found = true
+			return false
+		}
+		return false
+	})
+	return found
+}
+
+func blocksHaveDeferredRecover(pass *analysis.Pass, blocks []*gocfg.Block) bool {
+	for _, block := range blocks {
+		if block == nil {
+			continue
+		}
+		for _, node := range block.Nodes {
+			def, ok := node.(*ast.DeferStmt)
+			if ok && deferStmtCallsRecover(pass, def) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func deferStmtCallsRecover(pass *analysis.Pass, def *ast.DeferStmt) bool {
+	if def == nil || def.Call == nil {
+		return false
+	}
+	if lit, ok := stripParens(def.Call.Fun).(*ast.FuncLit); ok && lit.Body != nil {
+		return blockCallsDirectRecover(pass, lit.Body)
+	}
+	if fn := calledFunctionObject(pass, def.Call); fn != nil {
+		if decl := findFuncDeclForObject(pass, fn); decl != nil && decl.Body != nil {
+			return blockCallsDirectRecover(pass, decl.Body)
+		}
+	}
+	return false
+}
+
+func blockCallsDirectRecover(pass *analysis.Pass, body *ast.BlockStmt) bool {
+	if body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(inner ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, isLit := inner.(*ast.FuncLit); isLit {
+			return false
+		}
+		call, ok := inner.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		ident, ok := stripParens(call.Fun).(*ast.Ident)
+		if !ok || ident.Name != "recover" {
+			return true
+		}
+		if pass != nil && pass.TypesInfo != nil {
+			builtin, ok := pass.TypesInfo.Uses[ident].(*types.Builtin)
+			if !ok || builtin.Name() != "recover" {
+				return true
+			}
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+func isRecoveredPanicCall(pass *analysis.Pass, call *ast.CallExpr, noReturnCalls noReturnCallResolver) bool {
+	if !noReturnCalls.hasDeferredRecover || pass == nil || pass.TypesInfo == nil || call == nil {
+		return false
+	}
+	ident, ok := stripParens(call.Fun).(*ast.Ident)
+	if !ok || ident.Name != "panic" {
+		return false
+	}
+	builtin, ok := pass.TypesInfo.Uses[ident].(*types.Builtin)
+	return ok && builtin.Name() == "panic"
 }
 
 func isKnownNoReturnFunc(pkg *types.Package, name string) bool {

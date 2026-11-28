@@ -94,7 +94,10 @@ func buildInterprocSupergraphFromBlocksCanonical(
 	}
 
 	cache := make(map[string]*interprocFunctionSummary)
-	noReturnCalls := noReturnCallResolver{ssa: ssaRes}
+	noReturnCalls := noReturnCallResolver{
+		ssa:                ssaRes,
+		hasDeferredRecover: blocksHaveDeferredRecover(pass, blocks),
+	}
 	predicateValues := buildCFGSSAValueIndexFromResult(noReturnCalls.ssa)
 	mayReturn := computeProtocolMayReturn(pass, noReturnCalls)
 	for key, returns := range mayReturn {

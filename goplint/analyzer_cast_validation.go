@@ -82,6 +82,12 @@ func isAutoSkipContext(pass *analysis.Pass, call *ast.CallExpr, parent ast.Node,
 		if isAutoSkipCall(pass, outerCall) {
 			return true
 		}
+		if pass == nil || pass.TypesInfo == nil {
+			return false
+		}
+		if tv, typeOK := pass.TypesInfo.Types[outerCall.Fun]; !typeOK || !tv.IsType() {
+			return false
+		}
 	}
 
 	// Chained Validate: DddType(x).Validate() — validated directly on cast result.
@@ -141,6 +147,13 @@ func isAutoSkipAncestor(pass *analysis.Pass, start ast.Node, parentMap map[ast.N
 		if outerCall, ok := grandparent.(*ast.CallExpr); ok {
 			if isAutoSkipCall(pass, outerCall) {
 				return true
+			}
+			if pass == nil || pass.TypesInfo == nil {
+				break
+			}
+			// Do not tunnel through domain/helper function calls (only type conversions).
+			if tv, typeOK := pass.TypesInfo.Types[outerCall.Fun]; !typeOK || !tv.IsType() {
+				break
 			}
 		}
 		current = grandparent

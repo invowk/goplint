@@ -22,6 +22,8 @@ const cfgSSAConstraintAlternativeLimit = 256
 
 const cfgSSAPredicateFormulaPrefix = "ssa-formula-v1:"
 
+const cfgSSAPartialPredicateFormulaPrefix = "ssa-partial-formula-v1:"
+
 type cfgSSAConstraintFormula struct {
 	alternatives [][]cfgPredicateConstraint
 	// unsupported marks alternatives as a conservative over-approximation of
@@ -302,10 +304,18 @@ func cfgSSAFormulaFromPredicateProvenanceWithControl(
 	if feasibilityDeadlineReached(control) {
 		return cfgSSAConstraintFormula{}, true
 	}
-	if !strings.HasPrefix(provenance, cfgSSAPredicateFormulaPrefix) {
+	unsupportedPrefix := false
+	var encodedStr string
+	switch {
+	case strings.HasPrefix(provenance, cfgSSAPredicateFormulaPrefix):
+		encodedStr = strings.TrimPrefix(provenance, cfgSSAPredicateFormulaPrefix)
+	case strings.HasPrefix(provenance, cfgSSAPartialPredicateFormulaPrefix):
+		encodedStr = strings.TrimPrefix(provenance, cfgSSAPartialPredicateFormulaPrefix)
+		unsupportedPrefix = true
+	default:
 		return cfgSSAUnsupportedFormula(), false
 	}
-	encoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(provenance, cfgSSAPredicateFormulaPrefix))
+	encoded, err := base64.RawURLEncoding.DecodeString(encodedStr)
 	if err != nil {
 		return cfgSSAUnsupportedFormula(), false
 	}
@@ -318,7 +328,10 @@ func cfgSSAFormulaFromPredicateProvenanceWithControl(
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		return cfgSSAUnsupportedFormula(), false
 	}
-	formula := cfgSSAConstraintFormula{alternatives: make([][]cfgPredicateConstraint, 0, len(decoded))}
+	formula := cfgSSAConstraintFormula{
+		alternatives: make([][]cfgPredicateConstraint, 0, len(decoded)),
+		unsupported:  unsupportedPrefix,
+	}
 	for _, encodedAlternative := range decoded {
 		if feasibilityDeadlineReached(control) {
 			return cfgSSAConstraintFormula{}, true
@@ -352,6 +365,17 @@ func encodeCFGSSAPredicateFormula(formula cfgSSAConstraintFormula) string {
 	if formula.unsupported {
 		return ""
 	}
+	return encodeCFGSSAPredicateFormulaWithPrefix(formula, cfgSSAPredicateFormulaPrefix)
+}
+
+func encodeCFGSSAPartialPredicateFormula(formula cfgSSAConstraintFormula) string {
+	if !formulaHasConcreteConstraints(formula) {
+		return ""
+	}
+	return encodeCFGSSAPredicateFormulaWithPrefix(formula, cfgSSAPartialPredicateFormulaPrefix)
+}
+
+func encodeCFGSSAPredicateFormulaWithPrefix(formula cfgSSAConstraintFormula, prefix string) string {
 	formula.normalize()
 	type encodedConstraint struct {
 		Subject string `json:"subject"`
@@ -374,7 +398,16 @@ func encodeCFGSSAPredicateFormula(formula cfgSSAConstraintFormula) string {
 	if err != nil {
 		return ""
 	}
-	return cfgSSAPredicateFormulaPrefix + base64.RawURLEncoding.EncodeToString(encoded)
+	return prefix + base64.RawURLEncoding.EncodeToString(encoded)
+}
+
+func formulaHasConcreteConstraints(formula cfgSSAConstraintFormula) bool {
+	for _, alt := range formula.alternatives {
+		if len(alt) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func extractSSASwitchCasePredicate(
@@ -807,13 +840,16 @@ func cfgSSAPredicateProvenance(
 		)}
 	}
 	formula := extractSSAPredicateFormula(pass, values, condition, truthy)
-	if formula.unsupported {
+	if formula.unsupported && !formulaHasConcreteConstraints(formula) {
 		formula = extractSSASwitchCasePredicate(pass, values, from, truthy)
 	}
 	if formula.unsupported && cfgSSAPredicateIsNondeterministicBranch(condition) {
 		formula = cfgSSAConstraintFormula{alternatives: [][]cfgPredicateConstraint{{}}}
 	}
 	if formula.unsupported {
+		if encodedPartial := encodeCFGSSAPartialPredicateFormula(formula); encodedPartial != "" {
+			return []string{encodedPartial}
+		}
 		return []string{fmt.Sprintf(
 			"ssa-unsupported|from=%d|to=%d|condition=%s|truthy=%t",
 			from.Index,
