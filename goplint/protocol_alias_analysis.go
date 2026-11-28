@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"go/token"
 	"go/types"
-	"maps"
 	"slices"
 
 	"golang.org/x/tools/go/ssa"
@@ -83,7 +82,40 @@ func analyzeProtocolAliases(fn *ssa.Function, interner *protocolIdentityInterner
 		}
 	}
 
+	preInternProtocolFunctionValues(fn, interner)
 	return analysis
+}
+
+func preInternProtocolFunctionValues(fn *ssa.Function, interner *protocolIdentityInterner) {
+	if fn == nil || interner == nil || interner.frozen {
+		return
+	}
+	for _, parameter := range fn.Params {
+		if parameter != nil {
+			interner.internValue(parameter)
+		}
+	}
+	for _, freeVar := range fn.FreeVars {
+		if freeVar != nil {
+			interner.internValue(freeVar)
+		}
+	}
+	var ops [8]*ssa.Value
+	for _, block := range fn.Blocks {
+		if block == nil {
+			continue
+		}
+		for _, instruction := range block.Instrs {
+			if value, ok := instruction.(ssa.Value); ok {
+				interner.internValue(value)
+			}
+			for _, op := range instruction.Operands(ops[:0]) {
+				if op != nil && *op != nil {
+					interner.internValue(*op)
+				}
+			}
+		}
+	}
 }
 
 func (a *protocolAliasAnalysis) resolveBefore(instruction ssa.Instruction, value ssa.Value) (protocolIdentity, protocolAliasResolution) {
@@ -94,7 +126,11 @@ func (a *protocolAliasAnalysis) resolveBefore(instruction ssa.Instruction, value
 	if !ok {
 		return 0, protocolAliasUnknown
 	}
-	return snapshot.resolve(a.interner.internValue(value))
+	identity, found := a.interner.lookupValue(value)
+	if !found {
+		return 0, protocolAliasUnknown
+	}
+	return snapshot.resolve(identity)
 }
 
 func (a *protocolAliasAnalysis) uncertaintyBefore(instruction ssa.Instruction, value ssa.Value) protocolUncertaintySet {
@@ -116,7 +152,11 @@ func (a *protocolAliasAnalysis) resolvePointeeBefore(
 	if !ok {
 		return 0, protocolAliasUnknown
 	}
-	return snapshot.resolveMemory(a.interner.internValue(address))
+	identity, found := a.interner.lookupValue(address)
+	if !found {
+		return 0, protocolAliasUnknown
+	}
+	return snapshot.resolveMemory(identity)
 }
 
 func (a *protocolAliasAnalysis) mayAliasBefore(
@@ -131,7 +171,11 @@ func (a *protocolAliasAnalysis) mayAliasBefore(
 	if !ok {
 		return false
 	}
-	return snapshot.mayResolveTo(a.interner.internValue(value), object)
+	identity, found := a.interner.lookupValue(value)
+	if !found {
+		return false
+	}
+	return snapshot.mayResolveTo(identity, object)
 }
 
 func (a *protocolAliasAnalysis) pointeeMayAliasBefore(
@@ -146,7 +190,15 @@ func (a *protocolAliasAnalysis) pointeeMayAliasBefore(
 	if !ok {
 		return false
 	}
-	return slices.Contains(snapshot.possibleMemoryObjects(a.interner.internValue(address)), object)
+	identity, found := a.interner.lookupValue(address)
+	if !found {
+		return false
+	}
+	objects, bounded, ambiguous := snapshot.memoryState(identity)
+	if bounded {
+		return slices.Contains(objects, object)
+	}
+	return ambiguous
 }
 
 func protocolAliasInputState(
@@ -198,6 +250,10 @@ func transferProtocolAliasInstruction(
 	interner *protocolIdentityInterner,
 ) protocolAliasSnapshot {
 	if store, ok := instruction.(*ssa.Store); ok {
+		if _, isConst := store.Val.(*ssa.Const); isConst {
+			valID := interner.internValue(store.Val)
+			state.bind(valID, valID)
+		}
 		state.store(interner.internValue(store.Addr), interner.internValue(store.Val))
 		state.copyStructFieldCellsOnStore(store, interner)
 		if protocolAliasStoreEscapes(store) {
@@ -270,19 +326,24 @@ func transferProtocolAliasInstruction(
 	}
 	if load, ok := value.(*ssa.UnOp); ok && load.Op == token.MUL {
 		state.load(identity, interner.internValue(load.X))
+		state.snapshotStructFieldCellsOnLoad(identity, load, interner)
 		return state
 	}
 	if fieldVal, ok := value.(*ssa.Field); ok {
-		if load, ok := fieldVal.X.(*ssa.UnOp); ok && load.Op == token.MUL {
-			state.loadStructField(
-				identity,
-				interner.internValue(load.X),
-				fieldVal.Field,
-				protocolStaticFieldName(load.X.Type(), fieldVal.Field),
-				interner,
-			)
-			return state
+		root, chain, truncated := unwrapNestedStructFieldChain(fieldVal)
+		if !truncated && len(chain) > 0 {
+			if load, isLoad := root.(*ssa.UnOp); isLoad && load.Op == token.MUL {
+				state.loadNestedStructField(
+					identity,
+					interner.internValue(load),
+					chain,
+					interner,
+				)
+				return state
+			}
 		}
+		state.markAmbiguous(identity)
+		return state
 	}
 	if source, ok := interner.copySource(identity); ok {
 		state.copyBinding(identity, source)
@@ -413,10 +474,7 @@ func (s *protocolAliasSnapshot) invalidateIndirectPointerCallArgs(call *ssa.Call
 		for _, cell := range s.possibleObjects(interner.internValue(unwrapped)) {
 			s.markMemoryAmbiguous(cell)
 			if isStruct {
-				for fieldIdx := range structType.NumFields() {
-					fieldCell := interner.internFieldAddress(cell, fieldIdx, structType.Field(fieldIdx).Name(), 0)
-					s.markMemoryAmbiguous(fieldCell)
-				}
+				s.invalidateStructCellsRecursive(cell, structType, 0, interner)
 			}
 		}
 	}
@@ -569,335 +627,13 @@ func (s *protocolAliasSnapshot) load(identity, address protocolIdentity) {
 		return
 	}
 	if resolution == protocolAliasAmbiguous {
-		s.markAmbiguous(identity, s.possibleMemoryObjects(address)...)
+		objects, bounded, _ := s.memoryState(address)
+		if bounded {
+			s.markAmbiguous(identity, objects...)
+		} else {
+			s.markAmbiguous(identity)
+		}
 		return
 	}
 	s.markAmbiguous(identity)
-}
-
-func (s *protocolAliasSnapshot) loadStructField(
-	identity protocolIdentity,
-	baseAddr protocolIdentity,
-	fieldIndex int,
-	fieldName string,
-	interner *protocolIdentityInterner,
-) {
-	if interner == nil {
-		s.markAmbiguous(identity)
-		return
-	}
-	bases := s.possibleObjects(baseAddr)
-	if len(bases) == 0 {
-		s.markAmbiguous(identity)
-		return
-	}
-	if _, baseRes := s.resolve(baseAddr); baseRes == protocolAliasMust && len(bases) == 1 {
-		cell := interner.internFieldAddress(bases[0], fieldIndex, fieldName, 0)
-		if _, ambig := s.memoryAmbiguous[cell]; !ambig {
-			if obj, ok := s.memoryMust[cell]; ok {
-				s.bind(identity, obj)
-				return
-			}
-		} else {
-			var possible []protocolIdentity
-			for obj := range s.memoryPossible[cell] {
-				possible = append(possible, obj)
-			}
-			slices.Sort(possible)
-			s.markAmbiguous(identity, possible...)
-			return
-		}
-	}
-	possible := make([]protocolIdentity, 0, len(bases))
-	for _, base := range bases {
-		cell := interner.internFieldAddress(base, fieldIndex, fieldName, 0)
-		if obj, ok := s.memoryMust[cell]; ok {
-			possible = append(possible, obj)
-		}
-		for obj := range s.memoryPossible[cell] {
-			possible = append(possible, obj)
-		}
-	}
-	s.markAmbiguous(identity, possible...)
-}
-
-func (s *protocolAliasSnapshot) copyStructFieldCellsOnStore(store *ssa.Store, interner *protocolIdentityInterner) {
-	if store == nil || store.Addr == nil || store.Val == nil || interner == nil {
-		return
-	}
-	load, ok := store.Val.(*ssa.UnOp)
-	if !ok || load.Op != token.MUL || load.X == nil || load.Type() == nil {
-		return
-	}
-	structType, ok := types.Unalias(load.Type()).Underlying().(*types.Struct)
-	if !ok {
-		return
-	}
-	dstBases := s.possibleObjects(interner.internValue(store.Addr))
-	srcBases := s.possibleObjects(interner.internValue(load.X))
-	if len(dstBases) == 0 || len(srcBases) == 0 {
-		return
-	}
-	_, dstRes := s.resolve(interner.internValue(store.Addr))
-	_, srcRes := s.resolve(interner.internValue(load.X))
-	for fieldIdx := range structType.NumFields() {
-		fieldName := structType.Field(fieldIdx).Name()
-		var values []protocolIdentity
-		allMust := dstRes == protocolAliasMust && len(dstBases) == 1 && srcRes == protocolAliasMust && len(srcBases) == 1
-		var mustObj protocolIdentity
-		hasAny := false
-		for _, srcBase := range srcBases {
-			srcCell := interner.internFieldAddress(srcBase, fieldIdx, fieldName, 0)
-			if _, ambig := s.memoryAmbiguous[srcCell]; ambig {
-				allMust = false
-			}
-			if obj, ok := s.memoryMust[srcCell]; ok {
-				hasAny = true
-				values = append(values, obj)
-				mustObj = obj
-			}
-			for obj := range s.memoryPossible[srcCell] {
-				hasAny = true
-				allMust = false
-				values = append(values, obj)
-			}
-		}
-		if !hasAny {
-			continue
-		}
-		for _, dstCellBase := range dstBases {
-			dstCell := interner.internFieldAddress(dstCellBase, fieldIdx, fieldName, 0)
-			if allMust && mustObj != 0 {
-				s.memoryMust[dstCell] = mustObj
-				delete(s.memoryAmbiguous, dstCell)
-				delete(s.memoryPossible, dstCell)
-				continue
-			}
-			s.markMemoryAmbiguous(dstCell, values...)
-		}
-	}
-}
-
-func (s protocolAliasSnapshot) resolveMemory(address protocolIdentity) (protocolIdentity, protocolAliasResolution) {
-	addressObjects := s.possibleObjects(address)
-	_, addressResolution := s.resolve(address)
-	if addressResolution == protocolAliasUnknown || len(addressObjects) == 0 {
-		return 0, protocolAliasUnknown
-	}
-	objects := s.possibleMemoryObjects(address)
-	if addressResolution == protocolAliasMust && len(addressObjects) == 1 && len(objects) == 1 {
-		if object, ok := s.memoryMust[addressObjects[0]]; ok {
-			return object, protocolAliasMust
-		}
-	}
-	if len(objects) > 0 {
-		return 0, protocolAliasAmbiguous
-	}
-	return 0, protocolAliasUnknown
-}
-
-func (s protocolAliasSnapshot) possibleMemoryObjects(address protocolIdentity) []protocolIdentity {
-	objectsSet := make(map[protocolIdentity]struct{})
-	for _, cell := range s.possibleObjects(address) {
-		if object, ok := s.memoryMust[cell]; ok {
-			objectsSet[object] = struct{}{}
-		}
-		for object := range s.memoryPossible[cell] {
-			objectsSet[object] = struct{}{}
-		}
-	}
-	objects := make([]protocolIdentity, 0, len(objectsSet))
-	for object := range objectsSet {
-		objects = append(objects, object)
-	}
-	slices.Sort(objects)
-	return objects
-}
-
-func (s *protocolAliasSnapshot) markMemoryAmbiguous(cell protocolIdentity, objects ...protocolIdentity) {
-	if object, ok := s.memoryMust[cell]; ok {
-		objects = append(objects, object)
-	}
-	delete(s.memoryMust, cell)
-	s.memoryAmbiguous[cell] = struct{}{}
-	if len(objects) == 0 {
-		delete(s.memoryPossible, cell)
-		return
-	}
-	possible := s.memoryPossible[cell]
-	if possible == nil {
-		possible = make(map[protocolIdentity]struct{}, len(objects))
-		s.memoryPossible[cell] = possible
-	}
-	for _, object := range objects {
-		if object != 0 {
-			possible[object] = struct{}{}
-		}
-	}
-}
-
-func (s *protocolAliasSnapshot) escape(identity protocolIdentity) {
-	for _, cell := range s.possibleObjects(identity) {
-		objects := make([]protocolIdentity, 0, 1+len(s.memoryPossible[cell]))
-		if object, ok := s.memoryMust[cell]; ok {
-			objects = append(objects, object)
-		}
-		for object := range s.memoryPossible[cell] {
-			objects = append(objects, object)
-		}
-		s.markMemoryAmbiguous(cell, objects...)
-	}
-	s.killObject(identity)
-}
-
-func (s *protocolAliasSnapshot) killObject(identity protocolIdentity) {
-	object, resolution := s.resolve(identity)
-	if resolution == protocolAliasAmbiguous {
-		s.markAmbiguous(identity, s.possibleObjects(identity)...)
-		return
-	}
-	if resolution == protocolAliasUnknown {
-		object = identity
-	}
-	for candidate, target := range s.must {
-		if target == object {
-			s.markAmbiguous(candidate, object)
-		}
-	}
-	s.markAmbiguous(identity, object)
-}
-
-func (s protocolAliasSnapshot) resolve(identity protocolIdentity) (protocolIdentity, protocolAliasResolution) {
-	if _, ambiguous := s.ambiguous[identity]; ambiguous {
-		return 0, protocolAliasAmbiguous
-	}
-	object, ok := s.must[identity]
-	if !ok {
-		return 0, protocolAliasUnknown
-	}
-	return object, protocolAliasMust
-}
-
-func (s protocolAliasSnapshot) possibleObjects(identity protocolIdentity) []protocolIdentity {
-	if object, ok := s.must[identity]; ok {
-		return []protocolIdentity{object}
-	}
-	possible := s.possible[identity]
-	objects := make([]protocolIdentity, 0, len(possible))
-	for object := range possible {
-		objects = append(objects, object)
-	}
-	slices.Sort(objects)
-	return objects
-}
-
-func (s protocolAliasSnapshot) mayResolveTo(identity, object protocolIdentity) bool {
-	if resolved, ok := s.must[identity]; ok {
-		return resolved == object
-	}
-	if _, ambiguous := s.ambiguous[identity]; !ambiguous {
-		return false
-	}
-	possible, bounded := s.possible[identity]
-	if !bounded {
-		return true
-	}
-	_, ok := possible[object]
-	return ok
-}
-
-func (s protocolAliasSnapshot) join(other protocolAliasSnapshot) protocolAliasSnapshot {
-	joined := joinProtocolAliasBindings(s, other)
-	if len(s.memoryMust) == 0 && len(s.memoryAmbiguous) == 0 && len(other.memoryMust) == 0 && len(other.memoryAmbiguous) == 0 {
-		return joined
-	}
-	memory := joinProtocolAliasBindings(
-		protocolAliasSnapshot{must: s.memoryMust, ambiguous: s.memoryAmbiguous, possible: s.memoryPossible},
-		protocolAliasSnapshot{must: other.memoryMust, ambiguous: other.memoryAmbiguous, possible: other.memoryPossible},
-	)
-	joined.memoryMust = memory.must
-	joined.memoryAmbiguous = memory.ambiguous
-	joined.memoryPossible = memory.possible
-	return joined
-}
-
-func joinProtocolAliasBindings(s, other protocolAliasSnapshot) protocolAliasSnapshot {
-	joined := newProtocolAliasSnapshot()
-	identities := make(map[protocolIdentity]struct{}, len(s.must)+len(other.must))
-	for identity := range s.must {
-		identities[identity] = struct{}{}
-	}
-	for identity := range other.must {
-		identities[identity] = struct{}{}
-	}
-	for identity := range s.ambiguous {
-		identities[identity] = struct{}{}
-	}
-	for identity := range other.ambiguous {
-		identities[identity] = struct{}{}
-	}
-	for identity := range identities {
-		left, leftOK := s.must[identity]
-		right, rightOK := other.must[identity]
-		if leftOK && rightOK && left == right {
-			joined.must[identity] = left
-			continue
-		}
-		joined.ambiguous[identity] = struct{}{}
-		possible := make(map[protocolIdentity]struct{}, 2)
-		addProtocolAliasPossibilities(possible, s, identity)
-		addProtocolAliasPossibilities(possible, other, identity)
-		if len(possible) > 0 {
-			joined.possible[identity] = possible
-		}
-	}
-	return joined
-}
-
-func addProtocolAliasPossibilities(
-	destination map[protocolIdentity]struct{},
-	source protocolAliasSnapshot,
-	identity protocolIdentity,
-) {
-	if object, ok := source.must[identity]; ok {
-		destination[object] = struct{}{}
-		return
-	}
-	for object := range source.possible[identity] {
-		destination[object] = struct{}{}
-	}
-}
-
-func (s protocolAliasSnapshot) clone() protocolAliasSnapshot {
-	cloned := newProtocolAliasSnapshot()
-	maps.Copy(cloned.must, s.must)
-	maps.Copy(cloned.ambiguous, s.ambiguous)
-	for identity, possible := range s.possible {
-		cloned.possible[identity] = maps.Clone(possible)
-	}
-	maps.Copy(cloned.memoryMust, s.memoryMust)
-	maps.Copy(cloned.memoryAmbiguous, s.memoryAmbiguous)
-	for identity, possible := range s.memoryPossible {
-		cloned.memoryPossible[identity] = maps.Clone(possible)
-	}
-	return cloned
-}
-
-func (s protocolAliasSnapshot) equal(other protocolAliasSnapshot) bool {
-	if !maps.Equal(s.must, other.must) || !maps.Equal(s.ambiguous, other.ambiguous) || len(s.possible) != len(other.possible) ||
-		!maps.Equal(s.memoryMust, other.memoryMust) || !maps.Equal(s.memoryAmbiguous, other.memoryAmbiguous) ||
-		len(s.memoryPossible) != len(other.memoryPossible) {
-		return false
-	}
-	for identity, possible := range s.possible {
-		if !maps.Equal(possible, other.possible[identity]) {
-			return false
-		}
-	}
-	for identity, possible := range s.memoryPossible {
-		if !maps.Equal(possible, other.memoryPossible[identity]) {
-			return false
-		}
-	}
-	return true
 }

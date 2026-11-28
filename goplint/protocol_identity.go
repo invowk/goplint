@@ -38,6 +38,7 @@ type (
 
 	protocolIdentityInterner struct {
 		nextID      protocolIdentity
+		frozen      bool
 		values      map[ssa.Value]protocolIdentity
 		objects     map[string]protocolIdentity
 		descriptors map[protocolIdentity]protocolIdentityDescriptor
@@ -55,12 +56,23 @@ func newProtocolIdentityInterner() *protocolIdentityInterner {
 	}
 }
 
+func (i *protocolIdentityInterner) lookupValue(value ssa.Value) (protocolIdentity, bool) {
+	if i == nil || value == nil {
+		return 0, false
+	}
+	identity, ok := i.values[value]
+	return identity, ok
+}
+
 func (i *protocolIdentityInterner) internValue(value ssa.Value) protocolIdentity {
 	if value == nil {
 		return 0
 	}
 	if identity, ok := i.values[value]; ok {
 		return identity
+	}
+	if i.frozen {
+		return 0
 	}
 	if identity, ok := i.internAddressValue(value); ok {
 		i.values[value] = identity
@@ -85,6 +97,9 @@ func (i *protocolIdentityInterner) internValue(value ssa.Value) protocolIdentity
 }
 
 func (i *protocolIdentityInterner) internResult(fn *ssa.Function, slot int) protocolIdentity {
+	if i.frozen {
+		return 0
+	}
 	procedure := protocolProcedureKey(fn)
 	key := fmt.Sprintf("result|%s|%d", procedure, slot)
 	if identity, ok := i.objects[key]; ok {
@@ -152,6 +167,9 @@ func (i *protocolIdentityInterner) internIndexAddress(
 	index string,
 	position token.Pos,
 ) protocolIdentity {
+	if i.frozen {
+		return 0
+	}
 	base, ok := i.descriptor(baseIdentity)
 	if !ok || base.ObjectKey == "" || index == "" {
 		return 0
@@ -186,6 +204,9 @@ func (i *protocolIdentityInterner) internFieldAddress(
 	fieldName string,
 	position token.Pos,
 ) protocolIdentity {
+	if i.frozen {
+		return 0
+	}
 	base, ok := i.descriptor(baseIdentity)
 	if !ok || base.ObjectKey == "" {
 		return 0
@@ -225,6 +246,9 @@ func (i *protocolIdentityInterner) copySource(identity protocolIdentity) (protoc
 }
 
 func (i *protocolIdentityInterner) allocate(descriptor protocolIdentityDescriptor) protocolIdentity {
+	if i.frozen {
+		return 0
+	}
 	identity := i.nextID
 	i.nextID++
 	descriptor.ID = identity

@@ -76,6 +76,38 @@ type ssaResult struct {
 	valueIndexMu       sync.RWMutex
 	valueIndex         cfgSSAValueIndex
 	valueIndexReady    bool
+	aliasMu            sync.RWMutex
+	aliasByFunc        map[*ssa.Function]*protocolAliasAnalysis
+}
+
+func cachedProtocolAliases(ssaRes *ssaResult, fn *ssa.Function) *protocolAliasAnalysis {
+	if fn == nil {
+		return nil
+	}
+	if ssaRes != nil {
+		ssaRes.aliasMu.RLock()
+		cached := ssaRes.aliasByFunc[fn]
+		ssaRes.aliasMu.RUnlock()
+		if cached != nil {
+			return cached
+		}
+	}
+	interner := newProtocolIdentityInterner()
+	analysis := analyzeProtocolAliases(fn, interner)
+	interner.frozen = true
+	if ssaRes == nil {
+		return analysis
+	}
+	ssaRes.aliasMu.Lock()
+	defer ssaRes.aliasMu.Unlock()
+	if ssaRes.aliasByFunc == nil {
+		ssaRes.aliasByFunc = make(map[*ssa.Function]*protocolAliasAnalysis)
+	}
+	if existing := ssaRes.aliasByFunc[fn]; existing != nil {
+		return existing
+	}
+	ssaRes.aliasByFunc[fn] = analysis
+	return analysis
 }
 
 // protocolPackageFunctions returns the one canonical, immutable local-function

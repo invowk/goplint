@@ -316,6 +316,7 @@ func buildCompleteProtocolSummaryFact(
 		} else {
 			effects, complete = buildBranchingSSAProtocolSummaryForSlot(
 				pass,
+				ssaRes,
 				ssaFunction,
 				slot,
 			)

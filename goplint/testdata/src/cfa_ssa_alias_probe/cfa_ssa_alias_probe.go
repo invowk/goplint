@@ -178,8 +178,8 @@ func AmbiguousPreserveAlias(raw string, choose bool) ProbeTarget {
 	return x
 }
 
-// OverflowAlias creates more aliases than the conservative tracking budget
-// allows, so computeMustAliasKeys should return nil.
+// OverflowAlias creates a deep alias chain beyond 32 copy hops for
+// ssaFlowAliasMatcher stress verification.
 func OverflowAlias(raw string) ProbeTarget {
 	x := ProbeTarget(raw)
 	a01 := x

@@ -12,11 +12,6 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
-// ssaAliasSet holds additional objectKeys that must-alias the primary cast
-// target variable. When y := x and x = Cast(raw), validating y via
-// y.Validate() discharges x's validation requirement.
-type ssaAliasSet map[string]bool
-
 // castTarget identifies the LHS target of a cast assignment.
 // It stores a canonical key so equivalent selector forms (for example
 // (*cfg).Name and cfg.Name) match consistently.
@@ -26,7 +21,6 @@ type castTarget struct {
 	typeKey          string
 	staticType       types.Type
 	dynamicIndexBase string
-	aliasKeys        ssaAliasSet // nil when SSA alias tracking is off
 	originExpr       ast.Expr
 	declarationExpr  ast.Expr
 	flowAliases      *ssaFlowAliasMatcher
@@ -71,10 +65,6 @@ func (t castTarget) matchesExpr(pass *analysis.Pass, expr ast.Expr) bool {
 	}
 	if t.flowAliases != nil {
 		return t.flowAliases.matches(pass, expr)
-	}
-	// SSA alias set enrichment: check if expr's objectKey is a known alias.
-	if len(t.aliasKeys) > 0 && key != "" {
-		return t.aliasKeys[key]
 	}
 	return false
 }

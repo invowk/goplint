@@ -143,6 +143,7 @@ type branchingSSAValidationProof struct {
 
 func buildBranchingSSAProtocolSummaryForSlot(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	fn *ssa.Function,
 	slot calleeTargetSlot,
 ) ([]ProtocolSummaryEffectFact, bool) {
@@ -153,10 +154,13 @@ func buildBranchingSSAProtocolSummaryForSlot(
 	if !ok {
 		return nil, false
 	}
-	interner := newProtocolIdentityInterner()
-	aliases := analyzeProtocolAliases(fn, interner)
-	paramID := interner.internValue(param)
-	if paramID == 0 {
+	aliases := cachedProtocolAliases(ssaRes, fn)
+	if aliases == nil || aliases.interner == nil {
+		return nil, false
+	}
+	interner := aliases.interner
+	paramID, found := interner.lookupValue(param)
+	if !found || paramID == 0 {
 		return nil, false
 	}
 	invocations := collectProtocolValidationInvocations(fn, interner)
