@@ -303,7 +303,15 @@ func protocolSSAInstrMayMutateReceiver(
 		if _, ok := protocolValidateReceiver(typed.Common()); ok {
 			return false
 		}
-		if _, isBuiltin := typed.Common().Value.(*ssa.Builtin); isBuiltin {
+		if builtin, isBuiltin := typed.Common().Value.(*ssa.Builtin); isBuiltin {
+			if builtin.Name() == "len" || builtin.Name() == "cap" {
+				return false
+			}
+			for _, arg := range typed.Common().Args {
+				if protocolSSAAddrSharesReceiver(arg, recv) || protocolSSASliceArgMayContainReceiver(arg, recv) {
+					return true
+				}
+			}
 			return false
 		}
 		if capturedByClosure {

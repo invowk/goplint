@@ -521,19 +521,30 @@ func transferProtocolPhi(
 	possible := make(map[protocolIdentity]struct{})
 	allMust := true
 	hasReachedEdge := false
+	hasUnbounded := false
 	for edgeIndex, edge := range phi.Edges {
 		if edgeIndex >= len(block.Preds) || !reached[block.Preds[edgeIndex]] {
 			continue
 		}
 		hasReachedEdge = true
 		edgeIdentity := interner.internValue(edge)
-		object, resolution := out[block.Preds[edgeIndex]].resolve(edgeIdentity)
+		predState := out[block.Preds[edgeIndex]]
+		object, resolution := predState.resolve(edgeIdentity)
 		if resolution == protocolAliasMust {
 			possible[object] = struct{}{}
 			continue
 		}
 		allMust = false
-		for _, candidate := range out[block.Preds[edgeIndex]].possibleObjects(edgeIdentity) {
+		if resolution == protocolAliasUnknown {
+			hasUnbounded = true
+			continue
+		}
+		candidates := predState.possibleObjects(edgeIdentity)
+		if len(candidates) == 0 {
+			hasUnbounded = true
+			continue
+		}
+		for _, candidate := range candidates {
 			possible[candidate] = struct{}{}
 		}
 	}
@@ -542,7 +553,7 @@ func transferProtocolPhi(
 		objects = append(objects, object)
 	}
 	slices.Sort(objects)
-	if !hasReachedEdge || len(objects) == 0 {
+	if !hasReachedEdge || hasUnbounded || len(objects) == 0 {
 		state.markAmbiguous(identity)
 		return state
 	}

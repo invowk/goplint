@@ -491,7 +491,11 @@ func (s *branchingSSASummaryState) storeEscapesValue(addr ssa.Value) bool {
 	if otherParam, isParam := root.(*ssa.Parameter); isParam && otherParam != s.param {
 		return true
 	}
-	if alloc, isAlloc := root.(*ssa.Alloc); isAlloc && !alloc.Heap {
+	alloc, isAlloc := root.(*ssa.Alloc)
+	if !isAlloc {
+		return true
+	}
+	if !alloc.Heap {
 		return false
 	}
 	return s.paramIsMutable && protocolSSAGlobalOrHeapAddr(addr)
@@ -502,13 +506,10 @@ func (s *branchingSSASummaryState) mapEscapesValue(m ssa.Value) bool {
 		return false
 	}
 	root := ssaEscapeRoot(m)
-	if _, isGlobal := root.(*ssa.Global); isGlobal {
+	if _, isLocalMap := root.(*ssa.MakeMap); !isLocalMap {
 		return true
 	}
-	if otherParam, isParam := root.(*ssa.Parameter); isParam && otherParam != s.param {
-		return true
-	}
-	return protocolSSAGlobalOrHeapAddr(m) || protocolSSAGlobalOrHeapAddr(root)
+	return protocolSSAGlobalOrHeapAddr(m)
 }
 
 func (s *branchingSSASummaryState) inspectCallInstruction(

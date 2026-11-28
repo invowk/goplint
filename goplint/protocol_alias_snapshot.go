@@ -11,7 +11,10 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-const maxNestedStructFieldDepth = 6
+const (
+	maxNestedStructFieldDepth = 6
+	maxNestedStructCopyDepth  = 32
+)
 
 type protocolStructFieldStep struct {
 	index int
@@ -186,7 +189,7 @@ func (s *protocolAliasSnapshot) invalidateStructFieldCellsRecursive(
 	depth int,
 	interner *protocolIdentityInterner,
 ) {
-	if structType == nil || depth >= maxNestedStructFieldDepth || len(dstBases) == 0 {
+	if structType == nil || depth >= maxNestedStructCopyDepth || len(dstBases) == 0 {
 		return
 	}
 	strongDst := dstRes == protocolAliasMust && len(dstBases) == 1
@@ -218,7 +221,7 @@ func (s *protocolAliasSnapshot) copyStructFieldCellsRecursive(
 	depth int,
 	interner *protocolIdentityInterner,
 ) {
-	if structType == nil || depth >= maxNestedStructFieldDepth || len(dstBases) == 0 || len(srcBases) == 0 {
+	if structType == nil || depth >= maxNestedStructCopyDepth || len(dstBases) == 0 || len(srcBases) == 0 {
 		return
 	}
 	strongDst := dstRes == protocolAliasMust && len(dstBases) == 1
@@ -291,7 +294,7 @@ func (s *protocolAliasSnapshot) invalidateStructCellsRecursive(
 	depth int,
 	interner *protocolIdentityInterner,
 ) {
-	if structType == nil || depth >= maxNestedStructFieldDepth || cell == 0 {
+	if structType == nil || depth >= maxNestedStructCopyDepth || cell == 0 {
 		return
 	}
 	for fieldIdx := range structType.NumFields() {
@@ -392,12 +395,14 @@ func (s *protocolAliasSnapshot) overwriteMemoryAmbiguous(cell protocolIdentity, 
 }
 
 func (s *protocolAliasSnapshot) markMemoryAmbiguous(cell protocolIdentity, objects ...protocolIdentity) {
+	_, alreadyAmbig := s.memoryAmbiguous[cell]
+	alreadyUnbounded := alreadyAmbig && len(s.memoryPossible[cell]) == 0
 	if object, ok := s.memoryMust[cell]; ok {
 		objects = append(objects, object)
 	}
 	delete(s.memoryMust, cell)
 	s.memoryAmbiguous[cell] = struct{}{}
-	if len(objects) == 0 {
+	if alreadyUnbounded || len(objects) == 0 {
 		delete(s.memoryPossible, cell)
 		return
 	}
@@ -522,9 +527,9 @@ func joinProtocolAliasBindings(s, other protocolAliasSnapshot) protocolAliasSnap
 		}
 		joined.ambiguous[identity] = struct{}{}
 		possible := make(map[protocolIdentity]struct{}, 2)
-		addProtocolAliasPossibilities(possible, s, identity)
-		addProtocolAliasPossibilities(possible, other, identity)
-		if len(possible) > 0 {
+		leftUnbounded := addProtocolAliasPossibilities(possible, s, identity)
+		rightUnbounded := addProtocolAliasPossibilities(possible, other, identity)
+		if !leftUnbounded && !rightUnbounded && len(possible) > 0 {
 			joined.possible[identity] = possible
 		}
 	}
@@ -535,14 +540,22 @@ func addProtocolAliasPossibilities(
 	destination map[protocolIdentity]struct{},
 	source protocolAliasSnapshot,
 	identity protocolIdentity,
-) {
+) (unbounded bool) {
 	if object, ok := source.must[identity]; ok {
 		destination[object] = struct{}{}
-		return
+		return false
 	}
-	for object := range source.possible[identity] {
-		destination[object] = struct{}{}
+	if _, ambig := source.ambiguous[identity]; ambig {
+		possible := source.possible[identity]
+		if len(possible) == 0 {
+			return true
+		}
+		for object := range possible {
+			destination[object] = struct{}{}
+		}
+		return false
 	}
+	return false
 }
 
 func (s protocolAliasSnapshot) clone() protocolAliasSnapshot {

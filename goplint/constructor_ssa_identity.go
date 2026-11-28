@@ -469,7 +469,8 @@ func (model constructorSSAIdentityModel) targetForObject(objectKey string) (cast
 	if objectKey == "" || model.function == nil || model.aliases == nil {
 		return castTarget{}, false
 	}
-	for _, obligations := range model.returnsByPosition {
+	for _, position := range slices.Sorted(maps.Keys(model.returnsByPosition)) {
+		obligations := model.returnsByPosition[position]
 		for _, obligation := range obligations {
 			if obligation.ObjectKey != objectKey || obligation.Identity == 0 {
 				continue
@@ -515,7 +516,8 @@ func (model constructorSSAIdentityModel) returnErrorResult(position token.Pos) p
 func (model constructorSSAIdentityModel) delegatedCallForObject(
 	objectKey string,
 ) (ssa.CallInstruction, int, bool) {
-	for _, obligations := range model.returnsByPosition {
+	for _, position := range slices.Sorted(maps.Keys(model.returnsByPosition)) {
+		obligations := model.returnsByPosition[position]
 		for _, obligation := range obligations {
 			if obligation.ObjectKey != objectKey || obligation.Value == nil {
 				continue
@@ -534,7 +536,8 @@ func (model constructorSSAIdentityModel) delegatedCallForObject(
 
 func (model constructorSSAIdentityModel) returnObjectKeys() []string {
 	unique := make(map[string]struct{})
-	for _, obligations := range model.returnsByPosition {
+	for _, position := range slices.Sorted(maps.Keys(model.returnsByPosition)) {
+		obligations := model.returnsByPosition[position]
 		for _, obligation := range obligations {
 			if obligation.ObjectKey != "" {
 				unique[obligation.ObjectKey] = struct{}{}

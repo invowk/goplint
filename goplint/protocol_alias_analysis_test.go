@@ -625,3 +625,74 @@ func BranchingSummaryTarget(n Item, flag bool) error {
 		wg.Wait()
 	})
 }
+
+func TestJointAuditAliasLatticeUnboundedJoinAndDeepOverwrite(t *testing.T) {
+	t.Parallel()
+
+	t.Run("join and markMemoryAmbiguous preserve unbounded ambiguity", func(t *testing.T) {
+		t.Parallel()
+		const (
+			idReg  protocolIdentity = 10
+			idPtr  protocolIdentity = 12
+			idCell protocolIdentity = 11
+			objA   protocolIdentity = 100
+			objB   protocolIdentity = 101
+		)
+		left := newProtocolAliasSnapshot()
+		left.markAmbiguous(idReg)
+		left.bind(idPtr, idCell)
+		left.markMemoryAmbiguous(idCell)
+
+		right := newProtocolAliasSnapshot()
+		right.bind(idReg, objA)
+		right.bind(idPtr, idCell)
+		right.memoryMust[idCell] = objA
+
+		joined := left.join(right)
+		if possible := joined.possibleObjects(idReg); len(possible) != 0 {
+			t.Fatalf("join narrowed unbounded register ambiguity to %v", possible)
+		}
+		memObjs, bounded, ambig := joined.memoryState(idPtr)
+		if !ambig || bounded || len(memObjs) != 0 {
+			t.Fatalf("join narrowed unbounded memory ambiguity: objects=%v bounded=%t ambig=%t", memObjs, bounded, ambig)
+		}
+
+		// Calling markMemoryAmbiguous with specific objects on an already-unbounded cell stays unbounded.
+		left.markMemoryAmbiguous(idCell, objB)
+		if len(left.memoryPossible[idCell]) != 0 {
+			t.Fatalf("markMemoryAmbiguous narrowed unbounded cell to %v", left.memoryPossible[idCell])
+		}
+	})
+
+	t.Run("whole-struct overwrite clears depth 7 nested struct cell", func(t *testing.T) {
+		t.Parallel()
+		const source = `package probe
+
+type Item string
+type D1 struct{ D2 D2 }
+type D2 struct{ D3 D3 }
+type D3 struct{ D4 D4 }
+type D4 struct{ D5 D5 }
+type D5 struct{ D6 D6 }
+type D6 struct{ D7 D7 }
+type D7 struct{ V Item }
+
+func OverwriteDepthSeven(raw Item) Item {
+	var dst, empty D1
+	dst.D2.D3.D4.D5.D6.D7.V = raw
+	dst = empty
+	return dst.D2.D3.D4.D5.D6.D7.V
+}
+`
+		pass, _ := buildTypedPassFromSource(t, source)
+		ssaRes := buildSSAForPass(pass)
+		fn := findMemberFunc(ssaRes.Pkg, "OverwriteDepthSeven")
+		a := cachedProtocolAliases(ssaRes, fn)
+		rawID, _ := a.interner.lookupValue(fn.Params[0])
+		ret := findFirstProtocolReturn(t, fn)
+		id, res := a.resolveBefore(ret, ret.Results[0])
+		if res == protocolAliasMust && id == rawID {
+			t.Fatalf("OverwriteDepthSeven kept stale depth-7 cell after overwrite")
+		}
+	})
+}

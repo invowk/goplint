@@ -217,6 +217,7 @@ func runIFDSPropagationWithStatsOptions(
 		initialState = *options.InitialState
 	}
 	rootEntry := interprocEntryFact{node: start, state: initialState}
+	rootEntryKey := rootEntry.key()
 	pathEdges := make(map[string]interprocPathEdge)
 	pathEdgeWitnesses := make(map[string]map[string]string)
 	queue := make([]string, 0)
@@ -438,7 +439,8 @@ func runIFDSPropagationWithStatsOptions(
 		nodeState := newIDEEdgeFunc(nodeTag).Apply(snapshot.state).withUncertainty(reason)
 		nodeEffect := snapshot.edgeFunction.then(nodeTag)
 		nodeReason := nodeState.pathOutcomeReason()
-		if options.ObserveExit != nil && snapshot.node.FuncKey == start.FuncKey &&
+		isRootFrame := snapshot.entry.key() == rootEntryKey
+		if options.ObserveExit != nil && isRootFrame && snapshot.node.FuncKey == start.FuncKey &&
 			graph.isFunctionExitNode(snapshot.node) {
 			options.ObserveExit(snapshot.node, nodeState)
 		}
@@ -457,10 +459,12 @@ func runIFDSPropagationWithStatsOptions(
 			nodeReason != pathOutcomeReasonNone && queryIdentity == protocolIdentityMustAlias {
 			queryIdentity = protocolIdentityMayAlias
 		}
-		if !nodeState.validationProven() &&
+		terminalHandled := false
+		if isRootFrame &&
+			!nodeState.validationProven() &&
 			nodeState.Identity < protocolIdentityMayAlias &&
 			terminalUnsafe(snapshot.node, node, nodeState) {
-			if witnessIsDischarged(
+			if !witnessIsDischarged(
 				witnessHash,
 				snapshot.path,
 				snapshot.witness,
@@ -468,51 +472,55 @@ func runIFDSPropagationWithStatsOptions(
 				cfgRefinementTriggerUnsafeCandidate,
 				dischargedWitnesses,
 			) {
-				continue
+				result := interprocPathResultFromOutcome(pathOutcomeUnsafe, pathOutcomeReasonNone, snapshot.path)
+				result.WitnessEdges = cloneInterprocWitnessEdges(snapshot.witness)
+				result.WitnessTerminal = snapshot.node
+				unsafeResult = preferInterprocResult(unsafeResult, result)
 			}
-			result := interprocPathResultFromOutcome(pathOutcomeUnsafe, pathOutcomeReasonNone, snapshot.path)
-			result.WitnessEdges = cloneInterprocWitnessEdges(snapshot.witness)
-			result.WitnessTerminal = snapshot.node
-			unsafeResult = preferInterprocResult(unsafeResult, result)
-			continue
+			terminalHandled = true
 		}
-		query := protocolRelevanceQuery{
-			ForwardReachable: nodeReason != pathOutcomeReasonNone,
-			SinkReachable: sinkReached ||
-				(sinkPolicy.TerminalCanObserve && len(returnEdges) == 0 && terminalCanObserveObligation(
-					terminalUnsafe,
+		if !terminalHandled {
+			query := protocolRelevanceQuery{
+				ForwardReachable: nodeReason != pathOutcomeReasonNone,
+				SinkReachable: sinkReached ||
+					(sinkPolicy.TerminalCanObserve && len(returnEdges) == 0 && terminalCanObserveObligation(
+						terminalUnsafe,
+						snapshot.node,
+						node,
+					)),
+				Identity:        queryIdentity,
+				PossibleEffects: nodeState.PossibleEffects,
+			}
+			relevantUncertainty := isRootFrame && nodeReason != pathOutcomeReasonNone && query.relevant(nodeState)
+			if relevantUncertainty {
+				if witnessIsDischarged(witnessHash, snapshot.path, snapshot.witness, snapshot.node, string(nodeReason), dischargedWitnesses) {
+					if len(returnEdges) == 0 {
+						continue
+					}
+					terminalHandled = true
+				} else {
+					result := interprocPathResultFromOutcome(pathOutcomeInconclusive, nodeReason, snapshot.path)
+					result.WitnessEdges = cloneInterprocWitnessEdges(snapshot.witness)
+					result.WitnessTerminal = snapshot.node
+					inconclusiveResult = preferInterprocResult(inconclusiveResult, result)
+				}
+			}
+			if isRootFrame && !relevantUncertainty && !terminalHandled && terminalUnsafe(snapshot.node, node, nodeState) {
+				if !witnessIsDischarged(
+					witnessHash,
+					snapshot.path,
+					snapshot.witness,
 					snapshot.node,
-					node,
-				)),
-			Identity:        queryIdentity,
-			PossibleEffects: nodeState.PossibleEffects,
-		}
-		relevantUncertainty := nodeReason != pathOutcomeReasonNone && query.relevant(nodeState)
-		if relevantUncertainty {
-			if witnessIsDischarged(witnessHash, snapshot.path, snapshot.witness, snapshot.node, string(nodeReason), dischargedWitnesses) {
-				continue
+					cfgRefinementTriggerUnsafeCandidate,
+					dischargedWitnesses,
+				) {
+					result := interprocPathResultFromOutcome(pathOutcomeUnsafe, pathOutcomeReasonNone, snapshot.path)
+					result.WitnessEdges = cloneInterprocWitnessEdges(snapshot.witness)
+					result.WitnessTerminal = snapshot.node
+					unsafeResult = preferInterprocResult(unsafeResult, result)
+				}
+				terminalHandled = true
 			}
-			result := interprocPathResultFromOutcome(pathOutcomeInconclusive, nodeReason, snapshot.path)
-			result.WitnessEdges = cloneInterprocWitnessEdges(snapshot.witness)
-			result.WitnessTerminal = snapshot.node
-			inconclusiveResult = preferInterprocResult(inconclusiveResult, result)
-		}
-		if !relevantUncertainty && terminalUnsafe(snapshot.node, node, nodeState) {
-			if witnessIsDischarged(
-				witnessHash,
-				snapshot.path,
-				snapshot.witness,
-				snapshot.node,
-				cfgRefinementTriggerUnsafeCandidate,
-				dischargedWitnesses,
-			) {
-				continue
-			}
-			result := interprocPathResultFromOutcome(pathOutcomeUnsafe, pathOutcomeReasonNone, snapshot.path)
-			result.WitnessEdges = cloneInterprocWitnessEdges(snapshot.witness)
-			result.WitnessTerminal = snapshot.node
-			unsafeResult = preferInterprocResult(unsafeResult, result)
-			continue
 		}
 
 		if len(returnEdges) > 0 {
@@ -528,6 +536,9 @@ func runIFDSPropagationWithStatsOptions(
 			}) {
 				break
 			}
+			continue
+		}
+		if terminalHandled {
 			continue
 		}
 

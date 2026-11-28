@@ -5,6 +5,7 @@ package goplint
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"go/ast"
 	"slices"
 	"sort"
@@ -161,10 +162,23 @@ func extractSSAConstraintsForWitnessRecordWithSSAControl(
 		return cfgSSAFormulaAndWithControl(prefix, suffix, control)
 	}
 	formula := cfgSSAConstraintFormula{alternatives: [][]cfgPredicateConstraint{{}}}
-	for _, edge := range witness.WitnessEdges {
+	frameStack := []int{0}
+	nextFrame := 0
+	for edgeIdx, edge := range witness.WitnessEdges {
 		if feasibilityDeadlineReached(control) {
 			return cfgSSAConstraintFormula{}, true
 		}
+		if edge.Kind == interprocEdgeCall {
+			nextFrame++
+			frameStack = append(frameStack, nextFrame)
+		} else if edgeIdx > 0 {
+			prev := witness.WitnessEdges[edgeIdx-1]
+			if prev.To.Kind == interprocNodeKindCall && prev.To.Key() != edge.From.Key() {
+				nextFrame++
+				frameStack = append(frameStack, nextFrame)
+			}
+		}
+		curFrame := frameStack[len(frameStack)-1]
 		for _, provenance := range edge.PredicateProvenance {
 			if feasibilityDeadlineReached(control) {
 				return cfgSSAConstraintFormula{}, true
@@ -173,10 +187,16 @@ func extractSSAConstraintsForWitnessRecordWithSSAControl(
 			if expired {
 				return cfgSSAConstraintFormula{}, true
 			}
+			if curFrame > 0 {
+				predicate = qualifyCFGSSAFormulaFrame(predicate, curFrame)
+			}
 			formula, expired = cfgSSAFormulaAndWithControl(formula, predicate, control)
 			if expired {
 				return cfgSSAConstraintFormula{}, true
 			}
+		}
+		if edge.Kind == interprocEdgeReturn && len(frameStack) > 1 {
+			frameStack = frameStack[:len(frameStack)-1]
 		}
 	}
 	if feasibilityDeadlineReached(control) {
@@ -270,6 +290,26 @@ func extractSSADominatingConstraintsForWitnessStartWithSSAControl(
 		return cfgSSAConstraintFormula{}, true
 	}
 	return formula, false
+}
+
+func qualifyCFGSSAFormulaFrame(formula cfgSSAConstraintFormula, frame int) cfgSSAConstraintFormula {
+	if frame <= 0 || len(formula.alternatives) == 0 {
+		return formula
+	}
+	prefix := fmt.Sprintf("f%d|", frame)
+	qualified := cfgSSAConstraintFormula{
+		alternatives: make([][]cfgPredicateConstraint, len(formula.alternatives)),
+		unsupported:  formula.unsupported,
+	}
+	for i, alt := range formula.alternatives {
+		qAlt := make([]cfgPredicateConstraint, len(alt))
+		for j, atom := range alt {
+			atom.subject = prefix + atom.subject
+			qAlt[j] = atom
+		}
+		qualified.alternatives[i] = qAlt
+	}
+	return qualified
 }
 
 func cfgSSAFormulaFromPredicateProvenance(provenance string) cfgSSAConstraintFormula {

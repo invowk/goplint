@@ -18,12 +18,33 @@ import (
 type cfgSSAValueIndex struct {
 	expressions map[ast.Expr]ssa.Value
 	objects     map[types.Object]ssa.Value
+	loopBlocks  map[*ssa.BasicBlock]bool
 }
 
 func newCFGSSAValueIndex() cfgSSAValueIndex {
 	return cfgSSAValueIndex{
 		expressions: make(map[ast.Expr]ssa.Value),
 		objects:     make(map[types.Object]ssa.Value),
+		loopBlocks:  make(map[*ssa.BasicBlock]bool),
+	}
+}
+
+func (index cfgSSAValueIndex) valueInLoop(value ssa.Value) bool {
+	block := ssaValueBlock(value)
+	return block != nil && index.loopBlocks[block]
+}
+
+func (index cfgSSAValueIndex) loopInvariantUnsafe(value ssa.Value) bool {
+	if !index.valueInLoop(value) {
+		return false
+	}
+	switch typed := value.(type) {
+	case *ssa.Phi:
+		return true
+	case *ssa.UnOp:
+		return typed.Op == token.MUL
+	default:
+		return false
 	}
 }
 
@@ -128,16 +149,22 @@ func indexCFGSSAFunctionValuesWithControl(
 			return true
 		}
 		if parameter != nil {
-			result.objects[parameter.Object()] = parameter
+			if obj, ok := parameter.Object().(*types.Var); ok && obj != nil {
+				result.objects[obj] = parameter
+			}
 		}
 	}
 	if function.Signature != nil && function.Signature.Recv() != nil && len(function.Params) > 0 {
 		result.objects[function.Signature.Recv()] = function.Params[0]
 	}
+	loopState := newDirectSSAPredicateState()
 	reassigned := make(map[types.Object]bool)
 	for _, block := range function.Blocks {
 		if feasibilityDeadlineReached(control) {
 			return true
+		}
+		if block != nil && result.loopBlocks != nil && loopState.blockInCycle(block) {
+			result.loopBlocks[block] = true
 		}
 		for _, instruction := range block.Instrs {
 			if feasibilityDeadlineReached(control) {
@@ -637,7 +664,7 @@ func extractSSAComparisonAtom(
 	operator token.Token,
 ) (cfgPredicateConstraint, bool) {
 	value, ok := cfgSSAValueForExpr(pass, values, subjectExpression)
-	if !ok || value == nil {
+	if !ok || value == nil || values.loopInvariantUnsafe(value) {
 		return cfgPredicateConstraint{}, false
 	}
 	if operator != token.EQL && operator != token.NEQ {

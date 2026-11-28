@@ -555,6 +555,9 @@ func buildProtocolSummaryFact(packagePath, functionName string, fn *ssa.Function
 	}
 	interner := newProtocolIdentityInterner()
 	for _, invocation := range collectProtocolValidationInvocations(fn, interner) {
+		if protocolSSAReceiverMutatedAfterCall(fn, invocation.Call, invocation.Receiver) {
+			continue
+		}
 		for resultSlot := range fn.Signature.Results().Len() {
 			directError := protocolFunctionAlwaysReturnsValueFromSlot(fn, invocation.Result, resultSlot)
 			if targetKind, targetSlot, ok := protocolSummaryInputSlot(fn, invocation.Receiver); ok && directError {

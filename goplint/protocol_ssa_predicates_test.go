@@ -364,3 +364,76 @@ func DeepPhiDAG(a string, flags [35]bool) bool {
 		_ = f
 	})
 }
+
+func TestJointAuditLoopPhiAndRecursiveWitnessFrames(t *testing.T) {
+	t.Parallel()
+
+	t.Run("loop equality on loop Phi and call stays unsupported (no false UNSAT)", func(t *testing.T) {
+		t.Parallel()
+		const src = `package probe
+
+import "errors"
+
+type CommandName string
+
+func (c CommandName) Validate() error {
+	if c == "" {
+		return errors.New("empty")
+	}
+	return nil
+}
+
+//plint:ignore -- raw test input
+func LoopFalseUNSAT(raw string) {
+	var x CommandName
+	state := 0
+	for range 2 {
+		if state == 1 {
+			_ = string(x)
+		}
+		if state == 0 {
+			x = CommandName(raw) // want "type conversion to CommandName from non-constant has inconclusive Validate\\(\\) path analysis"
+			state = 1
+		}
+	}
+}
+`
+		diags := runRegressionAnalyzer(t, map[string]string{"probe/probe.go": src}, map[string]string{
+			"check-cast-validation":     "true",
+			"check-use-before-validate": "true",
+		}, "probe")
+		assertHasCategory(t, diags, CategoryUnvalidatedCastInconclusive, 1)
+	})
+
+	t.Run("recursive call witness separates caller and callee predicate frames", func(t *testing.T) {
+		t.Parallel()
+		const src = `package probe
+
+import "errors"
+
+type CommandName string
+
+func (c CommandName) Validate() error {
+	if c == "" {
+		return errors.New("empty")
+	}
+	return nil
+}
+
+//plint:ignore -- raw test input
+func RecursiveEscape(mode int, raw string) {
+	if mode == 1 {
+		return
+	}
+	x := CommandName(raw) // want "type conversion to CommandName from non-constant without Validate\\(\\) check"
+	RecursiveEscape(1, string(x))
+	_ = string(x)
+}
+`
+		diags := runRegressionAnalyzer(t, map[string]string{"probe/probe.go": src}, map[string]string{
+			"check-cast-validation":     "true",
+			"check-use-before-validate": "true",
+		}, "probe")
+		assertHasCategory(t, diags, CategoryUnvalidatedCast, 1)
+	})
+}

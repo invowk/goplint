@@ -2,7 +2,7 @@
 #
 # goplint baseline — accepted DDD compliance findings
 # Regenerate: make update-baseline
-# Total: 1596 findings
+# Total: 1597 findings
 
 # Bare primitive type usage
 [primitive]
@@ -609,6 +609,7 @@ entries = [
     { id = "gpl4_66deb20d50728da8c8a34c2c84c2a3e8fa2bbb131898fe3f39d0f24b9f7961db", message = "struct field goplint.cfgRefinementRequest.OriginAnchors uses primitive type string (in map key and value)" },
     { id = "gpl4_674870c93bf2306107e73405b130c9051a37605fcc8e03005991b698ab3f8220", message = "parameter \"methodName\" of goplint.findMethodBody uses primitive type string" },
     { id = "gpl4_677b9fd7e030b374343fdd3ad9e901f015aeaaf96ece82d9a6ea1b389b95374d", message = "return value of mutationguard.EncodeEvent uses primitive type string" },
+    { id = "gpl4_679106cf4e508405135b5713ca2dbeddfe9d6bcb871cdf92ddd4743a5d432397", message = "parameter \"frame\" of goplint.qualifyCFGSSAFormulaFrame uses primitive type int" },
     { id = "gpl4_679484b2a5dea4fc5d2c47a9ee299571ba20f6dcb6c02f9b5b37aa7ab834b3f7", message = "struct field goplint.interprocNodeID.BlockIndex uses primitive type int32" },
     { id = "gpl4_679ea1d75b50a7cbb637a38f9526172ec5bc42f75ad886ab148bfc7096711093", message = "parameter \"key\" of goplint.hasMethodDirective uses primitive type string" },
     { id = "gpl4_67d24ec4900b8bed5baea8756ee8ca950174d1aa65078fd1ebc605c7d647e897", message = "return value of goplint.protocolInstructionIndex uses primitive type int" },

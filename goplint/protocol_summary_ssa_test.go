@@ -810,3 +810,106 @@ func Caller(raw string, flag bool) error {
 
 	assertHasCategory(t, diags, CategoryUnvalidatedCast, 1)
 }
+
+func TestJointAuditSummaryCallStoreEscapeAndClearMutation(t *testing.T) {
+	t.Parallel()
+
+	const src = `package audit
+
+import "errors"
+
+type Token string
+
+func (t Token) Validate() error {
+	if t == "" {
+		return errors.New("empty")
+	}
+	return nil
+}
+
+type MySlice []Token
+
+func (s MySlice) Validate() error {
+	for _, t := range s {
+		if err := t.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type Holder struct {
+	T Token
+}
+
+var (
+	globalH = &Holder{}
+	globalM = map[string]Token{}
+)
+
+func getHolder() *Holder      { return globalH }
+func getMap() map[string]Token { return globalM }
+
+func SneakyEscapeWithLen(t Token, cond bool) int {
+	if cond {
+		return 0
+	}
+	getHolder().T = t
+	return len(t)
+}
+
+func SneakyMapEscapeWithLen(t Token, cond bool) int {
+	if cond {
+		return 0
+	}
+	getMap()["k"] = t
+	return len(t)
+}
+
+func ValidateThenClear(s MySlice) (MySlice, error) {
+	err := s.Validate()
+	clear(s)
+	return s, err
+}
+`
+
+	pass, _ := buildTypedPassFromSource(t, src)
+	ssaRes := buildSSAForPass(pass)
+	if ssaRes == nil || ssaRes.Pkg == nil {
+		t.Fatal("buildSSAForPass() returned nil")
+	}
+	mayReturn := computeProtocolMayReturn(pass, noReturnCallResolver{ssa: ssaRes})
+
+	buildFor := func(name string) ProtocolSummaryFact {
+		obj := pass.Pkg.Scope().Lookup(name).(*types.Func)
+		res := resolveSSAFunction(ssaRes, obj)
+		return buildCompleteProtocolSummaryFact(pass, ssaRes, obj, res.Function, mayReturn)
+	}
+
+	t.Run("store to call-returned holder escapes instead of Preserve", func(t *testing.T) {
+		t.Parallel()
+		for _, name := range []string{"SneakyEscapeWithLen", "SneakyMapEscapeWithLen"} {
+			fact := buildFor(name)
+			if fact.Complete && !slices.ContainsFunc(fact.Effects, func(e ProtocolSummaryEffectFact) bool {
+				return e.Kind == protocolSummaryEffectEscape
+			}) {
+				t.Fatalf("%s missing Escape effect: %+v", name, fact.Effects)
+			}
+			if fact.Complete && slices.ContainsFunc(fact.Effects, func(e ProtocolSummaryEffectFact) bool {
+				return e.Kind == protocolSummaryEffectPreserve
+			}) {
+				t.Fatalf("%s unsoundly exported Preserve: %+v", name, fact.Effects)
+			}
+		}
+	})
+
+	t.Run("clear builtin invalidates conditional validation on slice", func(t *testing.T) {
+		t.Parallel()
+		fact := buildFor("ValidateThenClear")
+		if slices.ContainsFunc(fact.Effects, func(e ProtocolSummaryEffectFact) bool {
+			return e.Kind == protocolSummaryEffectValidate && e.TargetKind == protocolSummaryTargetResult
+		}) {
+			t.Fatalf("ValidateThenClear unsoundly exported result validation: %+v", fact.Effects)
+		}
+	})
+}
