@@ -106,98 +106,36 @@ func buildInterprocSupergraphFromBlocksCanonical(
 			graph.nonReturningFunctions[key] = true
 		}
 	}
-	for _, block := range blocks {
-		if block == nil || len(block.Nodes) == 0 {
-			continue
-		}
-		continuationNode := interprocNodeID{}
-		canContinue := false
-		for nodeIndex, node := range block.Nodes {
-			nodeID := interprocNodeID{FuncKey: funcKey, BlockIndex: block.Index, NodeIndex: nodeIndex, Kind: interprocNodeKindCFG}
-			graph.addNode(nodeID, node)
-			if canContinue {
-				graph.addEdge(interprocEdge{From: continuationNode, To: nodeID, Kind: interprocEdgeIntra})
+	appendInterprocCFGBlocks(
+		pass,
+		funcKey,
+		blocks,
+		blockEntryNode,
+		predicateValues,
+		&graph,
+		func(node ast.Node) []protocolCallEvent {
+			return graph.callEventIndex.eventsForNode(pass, funcKey, node)
+		},
+		func(callNode, returnNode interprocNodeID, event protocolCallEvent) bool {
+			if resolve {
+				return appendInterprocCallEvent(
+					pass, event, callNode, returnNode, &graph, cache, mayReturn, noReturnCalls, predicateValues,
+				)
 			}
-			continuationNode = nodeID
-			canContinue = true
-			for ordinal, event := range graph.callEventIndex.eventsForNode(pass, funcKey, node) {
-				callNode := interprocNodeID{
-					FuncKey: funcKey, BlockIndex: block.Index, NodeIndex: nodeIndex,
-					CallOrdinal: ordinal, Kind: interprocNodeKindCall,
-				}
-				returnNode := callNode
-				returnNode.Kind = interprocNodeKindReturn
-				graph.addCallNode(callNode, event)
-				graph.addCallNode(returnNode, event)
-				graph.addNode(returnNode, node)
-				graph.addEdge(interprocEdge{From: continuationNode, To: callNode, Kind: interprocEdgeIntra})
-				if resolve {
-					canContinue = appendInterprocCallEvent(
-						pass, event, callNode, returnNode, &graph, cache, mayReturn, noReturnCalls, predicateValues,
-					)
-				} else {
-					reason := pathOutcomeReasonUnresolvedTarget
-					if event.Phase != protocolCallEventSync || protocolCallIsBuiltin(event) {
-						reason = pathOutcomeReasonNone
-					}
-					if !event.Mapped {
-						reason = pathOutcomeReasonCallMapping
-					}
-					graph.addEdge(interprocEdge{
-						From: callNode, To: returnNode, Kind: interprocEdgeCallToReturn,
-						CallSite: callNode.Key(), Reason: reason,
-					})
-				}
-				if event.ShortCircuitConditional {
-					joinNode := interprocNodeID{
-						FuncKey:     funcKey,
-						BlockIndex:  block.Index,
-						NodeIndex:   nodeIndex,
-						CallOrdinal: ordinal + 1,
-						Kind:        interprocNodeKindCFG,
-					}
-					var joinAST ast.Node
-					if _, isRet := node.(*ast.ReturnStmt); isRet {
-						joinAST = node
-					}
-					graph.addNode(joinNode, joinAST)
-					graph.addEdge(interprocEdge{From: continuationNode, To: joinNode, Kind: interprocEdgeIntra})
-					if canContinue {
-						graph.addEdge(interprocEdge{From: returnNode, To: joinNode, Kind: interprocEdgeIntra})
-					}
-					continuationNode = joinNode
-					canContinue = true
-					continue
-				}
-				if !canContinue {
-					break
-				}
-				continuationNode = returnNode
+			reason := pathOutcomeReasonUnresolvedTarget
+			if event.Phase != protocolCallEventSync || protocolCallIsBuiltin(event) {
+				reason = pathOutcomeReasonNone
 			}
-			if !canContinue {
-				break
+			if !event.Mapped {
+				reason = pathOutcomeReasonCallMapping
 			}
-		}
-		hasMappedSucc := false
-		for _, succ := range block.Succs {
-			if !canContinue {
-				break
-			}
-			for _, entry := range nonEmptySuccessorEntries(succ, blockEntryNode) {
-				hasMappedSucc = true
-				graph.addEdge(interprocEdge{
-					From:                continuationNode,
-					To:                  entry,
-					Kind:                interprocEdgeIntra,
-					PredicateProvenance: cfgSSAPredicateProvenance(pass, predicateValues, block, succ),
-				})
-			}
-		}
-		if canContinue && !hasMappedSucc {
-			graph.terminalCFGNodes[continuationNode.Key()] = true
-			graph.functionExitNodes[continuationNode.Key()] = true
-		}
-	}
+			graph.addEdge(interprocEdge{
+				From: callNode, To: returnNode, Kind: interprocEdgeCallToReturn,
+				CallSite: callNode.Key(), Reason: reason,
+			})
+			return true
+		},
+	)
 	graph.buildEdgeIndex()
 	return graph
 }

@@ -142,6 +142,16 @@ The `--check-all` flag enables `--check-validate`, `--check-stringer`, `--check-
 │   ├── cfa_cast_validation.go      # canonical path-sensitive cast validation
 │   ├── cfa_closure.go              # inspectClosureCastsCFA (closure analysis with independent CFGs)
 │   ├── cfa_collect.go              # shared cast and method-value collection
+│   ├── cfa_interproc_graph.go      # canonical interprocedural supergraph & shared block builder
+│   ├── cfa_interproc_cfg_graph.go  # standalone CFG supergraph entrypoints
+│   ├── cfa_ssa_builder.go          # lazy SSA builder, availability tracking & immutable caches
+│   ├── cfa_ssa_constraints.go      # witness constraint assembly, encoding/decoding & normalization
+│   ├── cfa_traversal.go            # bounded CFG traversal & buildProtocolCFG
+│   ├── protocol_alias_matcher.go   # SSA flow-sensitive alias matching and cast enrichment
+│   ├── protocol_alias_snapshot.go  # alias snapshot lattice and nested struct cell transfers
+│   ├── protocol_ssa_predicates.go  # CFG/SSA value indexing and direct SSA branch predicate extraction
+│   ├── protocol_summary_ssa.go     # branching SSA cross-package summary builder
+│   ├── protocol_summary_ssa_helpers.go # branching SSA summary purity/validation-proof helpers
 │   ├── finding_sink.go             # JSONL machine findings stream used by baseline generation
 │   ├── *_test.go               # unit + integration tests
 │   └── testdata/src/               # analysistest fixture packages

@@ -78,6 +78,8 @@ type ssaResult struct {
 	valueIndexReady    bool
 	aliasMu            sync.RWMutex
 	aliasByFunc        map[*ssa.Function]*protocolAliasAnalysis
+	supergraphMu       sync.RWMutex
+	supergraphByDecl   map[*ast.FuncDecl]interprocSupergraph
 }
 
 func cachedProtocolAliases(ssaRes *ssaResult, fn *ssa.Function) *protocolAliasAnalysis {

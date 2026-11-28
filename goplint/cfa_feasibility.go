@@ -342,25 +342,23 @@ func exprConstraintValue(pass *analysis.Pass, expr ast.Expr) (string, bool) {
 	if expr == nil {
 		return "", false
 	}
-	switch node := stripParens(expr).(type) {
-	case *ast.Ident:
-		switch node.Name {
+	if ident, ok := stripParens(expr).(*ast.Ident); ok {
+		switch ident.Name {
 		case "nil":
 			return "<nil>", true
 		case "true", "false":
-			return node.Name, true
+			return ident.Name, true
 		}
-	case *ast.BasicLit:
-		return node.Value, true
 	}
-	if pass == nil || pass.TypesInfo == nil {
-		return "", false
+	if pass != nil && pass.TypesInfo != nil {
+		if tv, ok := pass.TypesInfo.Types[expr]; ok && tv.Value != nil {
+			return tv.Value.ExactString(), true
+		}
 	}
-	tv, ok := pass.TypesInfo.Types[expr]
-	if !ok || tv.Value == nil {
-		return "", false
+	if lit, ok := stripParens(expr).(*ast.BasicLit); ok {
+		return lit.Value, true
 	}
-	return tv.Value.ExactString(), true
+	return "", false
 }
 
 func strconvItoa(v int) string {
