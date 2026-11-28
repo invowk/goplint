@@ -16,30 +16,16 @@ import (
 	"testing"
 
 	"github.com/invowk/goplint/internal/mutationguard"
-	"github.com/invowk/goplint/internal/soundnessevidence"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
-func TestMutationGuardEnvironmentIsolatesAggregateOutputs(t *testing.T) {
+func TestMutationGuardEnvironmentIsolatesGOWORK(t *testing.T) {
 	t.Setenv("GOWORK", "caller-workspace")
-	t.Setenv(soundnessevidence.EnvEvidenceDir, "/tmp/aggregate-observations")
-	t.Setenv(soundnessgate.EnvReportPath, "/tmp/aggregate-report.json")
-	t.Setenv(soundnessgate.EnvSubgateReportPath, "/tmp/subgate-report.json")
 
 	values := make(map[string][]string)
 	for _, entry := range mutationGuardEnvironment() {
 		name, value, found := strings.Cut(entry, "=")
 		if found {
 			values[name] = append(values[name], value)
-		}
-	}
-	for _, name := range []string{
-		soundnessevidence.EnvEvidenceDir,
-		soundnessgate.EnvReportPath,
-		soundnessgate.EnvSubgateReportPath,
-	} {
-		if _, exists := values[name]; exists {
-			t.Errorf("mutation guard environment retained %s", name)
 		}
 	}
 	if got := values["GOWORK"]; !slices.Equal(got, []string{"off"}) {
@@ -80,7 +66,7 @@ func TestValidateProfileAcceptsV2GuardContract(t *testing.T) {
 	}
 	incomplete := manifest
 	incomplete.Mutations = slices.Clone(manifest.Mutations)
-	incomplete.Mutations[0].ChangedStages = []soundnessevidence.ExecutionStage{soundnessevidence.StageReporting}
+	incomplete.Mutations[0].ChangedStages = []executionStage{stageReporting}
 	if _, err := validateProfile(profile, incomplete); err == nil {
 		t.Fatal("validateProfile() accepted incomplete category stage coverage")
 	}
@@ -150,13 +136,13 @@ func TestValidateMutationGuardRejectsInvalidV2Contracts(t *testing.T) {
 	}{
 		{name: "empty stages", mutate: func(m *targetedMutation) { m.ChangedStages = nil }},
 		{name: "duplicate stages", mutate: func(m *targetedMutation) {
-			m.ChangedStages = []soundnessevidence.ExecutionStage{
-				soundnessevidence.StageReporting,
-				soundnessevidence.StageReporting,
+			m.ChangedStages = []executionStage{
+				stageReporting,
+				stageReporting,
 			}
 		}},
 		{name: "unknown stage", mutate: func(m *targetedMutation) {
-			m.ChangedStages = []soundnessevidence.ExecutionStage{"unknown"}
+			m.ChangedStages = []executionStage{"unknown"}
 		}},
 		{name: "missing selected test", mutate: func(m *targetedMutation) { m.Guard.SelectedTests = nil }},
 		{name: "subtest selected as root", mutate: func(m *targetedMutation) {
@@ -502,45 +488,13 @@ func TestValidateRepeatedAttributionRejectsDrift(t *testing.T) {
 	}
 }
 
-func TestMutationEvidenceCasesUseOnlyDeclaredChangedStages(t *testing.T) {
-	t.Parallel()
-
-	first := testMutation("mutant/propagation")
-	first.Categories = []string{"unvalidated-cast"}
-	first.ChangedStages = []soundnessevidence.ExecutionStage{soundnessevidence.StagePropagation}
-	second := testMutation("mutant/reporting")
-	second.Categories = []string{"unvalidated-cast"}
-	second.ChangedStages = []soundnessevidence.ExecutionStage{soundnessevidence.StageReporting}
-	results := []mutationResult{causalResult(first), causalResult(second)}
-	cases, err := mutationEvidenceCases([]targetedMutation{first, second}, results)
-	if err != nil {
-		t.Fatalf("mutationEvidenceCases() error = %v", err)
-	}
-	observation, err := soundnessevidence.ObservationFromCases(
-		"unvalidated-cast.mutation",
-		"targeted-mutation",
-		"cmd/targeted-mutation/unvalidated-cast",
-		cases["unvalidated-cast"],
-	)
-	if err != nil {
-		t.Fatalf("ObservationFromCases() error = %v", err)
-	}
-	want := []soundnessevidence.ExecutionStage{
-		soundnessevidence.StagePropagation,
-		soundnessevidence.StageReporting,
-	}
-	if !slices.Equal(observation.Stages, want) {
-		t.Fatalf("mutation evidence stages = %v, want %v", observation.Stages, want)
-	}
-}
-
 func testMutation(id string) targetedMutation {
 	expected := mutationguard.Observation{Subject: "semantic-state", State: "clean"}
 	actual := mutationguard.Observation{Subject: "semantic-state", State: "mutated"}
 	return targetedMutation{
 		ID:            id,
 		Concern:       "the declared semantic concern",
-		ChangedStages: []soundnessevidence.ExecutionStage{soundnessevidence.StageReporting},
+		ChangedStages: []executionStage{stageReporting},
 		File:          "goplint/source.go",
 		Before:        "before",
 		BeforeSHA256:  digestText("before"),
@@ -555,23 +509,6 @@ func testMutation(id string) targetedMutation {
 					Expected:  expected,
 					Actual:    actual,
 				},
-			},
-		},
-	}
-}
-
-func causalResult(mutation targetedMutation) mutationResult {
-	expected := mutation.Guard.ExpectedMismatches[0]
-	return mutationResult{
-		ID:     mutation.ID,
-		Status: mutationStatusKilled,
-		GuardMismatches: []guardMismatchRecord{
-			{
-				MutantID:                    mutation.ID,
-				DeclaredConcern:             mutation.Concern,
-				FailingAssertion:            expected.Assertion,
-				ExpectedSemanticObservation: expected.Expected,
-				ActualSemanticObservation:   expected.Actual,
 			},
 		},
 	}

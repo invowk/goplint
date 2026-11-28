@@ -354,8 +354,8 @@
         "propagation"
       ],
       "file": "goplint/cfa_ifds_constructor_path.go",
-      "before": "if state.validationProven() {\n\t\t\t\t\tif nodeID.Kind == interprocNodeKindReturn {\n\t\t\t\t\t\treturn ideEdgeFuncIdentity, pathOutcomeReasonNone\n\t\t\t\t\t}\n\t\t\t\t\treturn postValidationTargetEffectWithSummaryStack(\n\t\t\t\t\t\ts.pass,\n\t\t\t\t\t\tnode,\n\t\t\t\t\t\ttarget,\n\t\t\t\t\t\tinput.SummaryStack,\n\t\t\t\t\t\ts.calleeSummaryCache,\n\t\t\t\t\t)\n\t\t\t\t}",
-      "before_sha256": "bd52f1c111ab7d72566e3e864c1a54d033dc23f0aee86d7d2736253db8db9e66",
+      "before": "if state.validationProven() {\n\t\t\t\t\tif nodeID.Kind == interprocNodeKindReturn {\n\t\t\t\t\t\treturn ideEdgeFuncIdentity, pathOutcomeReasonNone\n\t\t\t\t\t}\n\t\t\t\t\treturn postValidationTargetEffectWithSummaryStack(\n\t\t\t\t\t\ts.pass,\n\t\t\t\t\t\tnode,\n\t\t\t\t\t\ttarget,\n\t\t\t\t\t\tinput.SummaryStack,\n\t\t\t\t\t\ts.calleeSummaryCache,\n\t\t\t\t\t\ts.ssa,\n\t\t\t\t\t)\n\t\t\t\t}",
+      "before_sha256": "643b0ef76add056152f4625ac830bec1b30e3d228f216dfb2bcf9474cee1dd4e",
       "after": "if state.validationProven() {\n\t\t\t\t\tif nodeID.Kind == interprocNodeKindReturn {\n\t\t\t\t\t\treturn ideEdgeFuncIdentity, pathOutcomeReasonNone\n\t\t\t\t\t}\n\t\t\t\t\treturn ideEdgeFuncIdentity, pathOutcomeReasonNone\n\t\t\t\t}",
       "after_sha256": "6dd4d6bbbb13f54b02c2edb534bc076c8e23ba53acb8d4ccffc51d6f5892d8f1",
       "guard": {

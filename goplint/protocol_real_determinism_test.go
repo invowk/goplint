@@ -17,7 +17,6 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,8 +24,6 @@ import (
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
-
-	"github.com/invowk/goplint/internal/soundnessevidence"
 )
 
 type realDeterminismPackage struct {
@@ -70,8 +67,6 @@ func TestRealAnalyzerDeterminismAcrossPackageFileAndScheduleOrder(t *testing.T) 
 func TestCategoryDeterminismEvidence(t *testing.T) {
 	t.Parallel()
 
-	registrations := semanticEvidenceRegistrations(t)
-	catalog := mustLoadSemanticRuleCatalog(t)
 	for _, category := range protocolEvidenceCategories() {
 		t.Run(category, func(t *testing.T) {
 			t.Parallel()
@@ -82,85 +77,10 @@ func TestCategoryDeterminismEvidence(t *testing.T) {
 				forward.cases != reordered.cases || forward.diagnostics != reordered.diagnostics {
 				t.Fatalf("category %q changed under equivalent fixture schedule", category)
 			}
-			trace := forward.trace
-			trace.merge(reordered.trace)
-			trace.addProperties("equivalent-schedules-compared", "production-analyzer-executed")
-			trace.addDimensions(
-				"equivalent-schedules",
-				semanticFeatureForCategory(t, category),
-			)
-			registration := registrations[category+"."+string(soundnessevidence.LayerDeterminism)]
-			oracle := semanticOraclesByCategory(catalog)[category]
-			cases := categoryDeterminismCases(
-				t,
-				registration,
-				category,
-				forward,
-				reordered,
-				oracle,
-				trace,
-			)
-			emitSemanticObservation(t, semanticObservationFromCases(
-				t,
-				registration.ID,
-				"",
-				t.Name(),
-				cases,
-			))
+			forward.production.traces.requiredStages(t, category)
+			reordered.production.traces.requiredStages(t, category)
 		})
 	}
-}
-
-func categoryDeterminismCases(
-	t *testing.T,
-	registration soundnessevidence.Registration,
-	category string,
-	forward,
-	reordered nonCastCategoryExecution,
-	oracle semanticOracleSpec,
-	trace generatedExecutionTrace,
-) []soundnessevidence.SemanticCase {
-	t.Helper()
-
-	properties := trace.sortedProperties()
-	dimensions := trace.sortedDimensions()
-	cases := make([]soundnessevidence.SemanticCase, 0, forward.cases)
-	appendEntries := func(prefix, diagnosticCategory string, entries []semanticOracleEntry) {
-		for _, entry := range entries {
-			caseKey := entry.Fixture + "\x00" + entry.Symbol
-			caseTrace := generatedExecutionTrace{}
-			for _, stage := range forward.production.traces.stagesForCase(t, category, entry.Fixture) {
-				caseTrace.addStage(stage)
-			}
-			for _, stage := range reordered.production.traces.stagesForCase(t, category, entry.Fixture) {
-				caseTrace.addStage(stage)
-			}
-			cases = append(cases, soundnessevidence.SemanticCase{
-				ID:        prefix + "/" + entry.Fixture + "/" + entry.Symbol,
-				Category:  category,
-				Layer:     soundnessevidence.LayerDeterminism,
-				FeatureID: registration.FeatureID,
-				Boundary:  soundnessevidence.BoundaryDeterminismAnalyzer,
-				ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-					soundnessevidence.BoundaryDeterminismAnalyzer,
-					soundnessevidence.BoundaryProductionAnalyzer,
-				),
-				Outcome: soundnessevidence.OutcomeDeterministic,
-				DiagnosticCount: forward.production.hits[diagnosticCategory][caseKey] +
-					reordered.production.hits[diagnosticCategory][caseKey],
-				Stages:     caseTrace.orderedStages(),
-				Properties: slices.Clone(properties),
-				Dimensions: slices.Clone(dimensions),
-			})
-		}
-	}
-	appendEntries("must-report", category, oracle.MustReport)
-	appendEntries("must-not-report", category, oracle.MustNotReport)
-	appendEntries("must-be-inconclusive", semanticInconclusiveCategory(category), oracle.MustBeInconclusive)
-	slices.SortFunc(cases, func(left, right soundnessevidence.SemanticCase) int {
-		return strings.Compare(left.ID, right.ID)
-	})
-	return cases
 }
 
 func runRealAnalyzerDeterminismMatrix(t *testing.T) int {

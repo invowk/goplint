@@ -4,14 +4,11 @@ package goplint
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
-	"github.com/invowk/goplint/internal/soundnessevidence"
 	"golang.org/x/tools/go/analysis/analysistest"
 )
 
@@ -37,7 +34,6 @@ func TestSemanticEvidenceContract(t *testing.T) {
 	t.Parallel()
 
 	catalog := mustLoadSemanticRuleCatalog(t)
-	registrations := semanticEvidenceRegistrations(t)
 	rules := semanticRulesByCategory(catalog)
 	oracles := semanticOraclesByCategory(catalog)
 
@@ -45,7 +41,7 @@ func TestSemanticEvidenceContract(t *testing.T) {
 		t.Run(category, func(t *testing.T) {
 			t.Parallel()
 
-			t.Run(string(soundnessevidence.LayerRuleContract), func(t *testing.T) {
+			t.Run("rule-contract", func(t *testing.T) {
 				t.Parallel()
 
 				rule, hasRule := rules[category]
@@ -61,14 +57,6 @@ func TestSemanticEvidenceContract(t *testing.T) {
 				if rule.Category != category || oracle.Category != category {
 					t.Fatalf("category %q rule/oracle identity drift", category)
 				}
-				registration := registrations[category+"."+string(soundnessevidence.LayerRuleContract)]
-				emitExecutedSemanticObservation(t, registration, []soundnessevidence.SemanticCase{
-					semanticCatalogCase(
-						registration,
-						category+"/catalog-contract",
-						[]string{"catalog-rule-matched", "exact-category-bound"},
-					),
-				})
 			})
 		})
 	}
@@ -78,7 +66,6 @@ func TestSemanticEvidenceProduction(t *testing.T) {
 	t.Parallel()
 
 	catalog := mustLoadSemanticRuleCatalog(t)
-	registrations := semanticEvidenceRegistrations(t)
 	rules := semanticRulesByCategory(catalog)
 
 	for _, category := range protocolEvidenceCategories() {
@@ -89,39 +76,19 @@ func TestSemanticEvidenceProduction(t *testing.T) {
 			execution := executeSemanticProductionEvidence(t, rules[category], category, oracle)
 			execution.traces.requiredStages(t, category)
 
-			t.Run(string(soundnessevidence.LayerMustReport), func(t *testing.T) {
+			t.Run("must-report", func(t *testing.T) {
 				t.Parallel()
 
 				requireOracleEntries(t, execution, category, oracle.MustReport, true)
-				registration := registrations[category+"."+string(soundnessevidence.LayerMustReport)]
-				emitExecutedSemanticObservation(t, registration, semanticOracleCases(
-					t,
-					registration,
-					execution,
-					category,
-					"must-report",
-					oracle.MustReport,
-					[]string{"diagnostic-emitted", "fixture-executed"},
-				))
 			})
 
-			t.Run(string(soundnessevidence.LayerMustNotReport), func(t *testing.T) {
+			t.Run("must-not-report", func(t *testing.T) {
 				t.Parallel()
 
 				requireOracleEntries(t, execution, category, oracle.MustNotReport, false)
-				registration := registrations[category+"."+string(soundnessevidence.LayerMustNotReport)]
-				emitExecutedSemanticObservation(t, registration, semanticOracleCases(
-					t,
-					registration,
-					execution,
-					category,
-					"must-not-report",
-					oracle.MustNotReport,
-					[]string{"fixture-executed", "no-diagnostic-emitted"},
-				))
 			})
 
-			t.Run(string(soundnessevidence.LayerMustBeInconclusive), func(t *testing.T) {
+			t.Run("must-be-inconclusive", func(t *testing.T) {
 				t.Parallel()
 
 				inconclusiveCategory := semanticInconclusiveCategory(category)
@@ -132,19 +99,9 @@ func TestSemanticEvidenceProduction(t *testing.T) {
 					oracle.MustBeInconclusive,
 					true,
 				)
-				registration := registrations[category+"."+string(soundnessevidence.LayerMustBeInconclusive)]
-				emitExecutedSemanticObservation(t, registration, semanticOracleCases(
-					t,
-					registration,
-					execution,
-					inconclusiveCategory,
-					"must-be-inconclusive",
-					oracle.MustBeInconclusive,
-					[]string{"blocking-inconclusive-emitted", "fixture-executed"},
-				))
 			})
 
-			t.Run(string(soundnessevidence.LayerProduction), func(t *testing.T) {
+			t.Run("production-integration", func(t *testing.T) {
 				t.Parallel()
 
 				requireOracleEntries(t, execution, category, oracle.MustReport, true)
@@ -156,38 +113,6 @@ func TestSemanticEvidenceProduction(t *testing.T) {
 					oracle.MustBeInconclusive,
 					true,
 				)
-				registration := registrations[category+"."+string(soundnessevidence.LayerProduction)]
-				cases := semanticOracleCases(
-					t,
-					registration,
-					execution,
-					category,
-					"negative",
-					oracle.MustReport,
-					[]string{"negative-path-executed"},
-				)
-				cases = append(cases, semanticOracleCases(
-					t,
-					registration,
-					execution,
-					category,
-					"positive",
-					oracle.MustNotReport,
-					[]string{"positive-path-executed"},
-				)...)
-				cases = append(cases, semanticOracleCases(
-					t,
-					registration,
-					execution,
-					semanticInconclusiveCategory(category),
-					"uncertainty",
-					oracle.MustBeInconclusive,
-					[]string{"uncertainty-path-executed"},
-				)...)
-				slices.SortFunc(cases, func(left, right soundnessevidence.SemanticCase) int {
-					return strings.Compare(left.ID, right.ID)
-				})
-				emitExecutedSemanticObservation(t, registration, cases)
 			})
 		})
 	}
@@ -197,7 +122,6 @@ func TestProtocolProductionRoutingEvidence(t *testing.T) {
 	t.Parallel()
 
 	catalog := mustLoadSemanticRuleCatalog(t)
-	registrations := semanticEvidenceRegistrations(t)
 	rules := semanticRulesByCategory(catalog)
 	oracles := semanticOraclesByCategory(catalog)
 
@@ -207,27 +131,11 @@ func TestProtocolProductionRoutingEvidence(t *testing.T) {
 
 			execution := executeSemanticProductionEvidence(t, rules[category], category, oracles[category])
 			execution.traces.requiredStages(t, category)
-			registration := registrations[category+"."+string(soundnessevidence.LayerOwnerRoute)]
 			routeIDs := execution.traces.routeCaseIDs(t, category)
-			cases := make([]soundnessevidence.SemanticCase, 0, len(routeIDs))
 			for _, caseID := range routeIDs {
 				fixture, _, _ := strings.Cut(caseID, "/route/")
-				cases = append(cases, soundnessevidence.SemanticCase{
-					ID:        caseID,
-					Category:  registration.Category,
-					Layer:     registration.Layer,
-					FeatureID: registration.FeatureID,
-					Boundary:  registration.Boundary,
-					ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-						soundnessevidence.BoundaryProductionAnalyzer,
-					),
-					Outcome:    registration.Expected.Outcome,
-					Stages:     execution.traces.stagesForCase(t, category, fixture),
-					Properties: []string{"category-owner-executed", "production-route-executed"},
-					Dimensions: []string{registration.FeatureID},
-				})
+				execution.traces.stagesForCase(t, category, fixture)
 			}
-			emitExecutedSemanticObservation(t, registration, cases)
 		})
 	}
 }
@@ -405,7 +313,7 @@ func (recorder *semanticEvidenceTraceRecorder) observe(event semanticEvidenceTra
 	recorder.events = append(recorder.events, event)
 }
 
-func (recorder *semanticEvidenceTraceRecorder) requiredStages(t *testing.T, category string) []soundnessevidence.ExecutionStage {
+func (recorder *semanticEvidenceTraceRecorder) requiredStages(t *testing.T, category string) []string {
 	t.Helper()
 
 	featureID, owner, route := semanticEvidenceRouteIdentity(t, category)
@@ -417,12 +325,12 @@ func (recorder *semanticEvidenceTraceRecorder) requiredStages(t *testing.T, cate
 			seen[event.Stage] = true
 		}
 	}
-	stages := make([]soundnessevidence.ExecutionStage, 0, 2)
+	stages := make([]string, 0, 2)
 	for _, stage := range []string{semanticEvidenceStageSourceExtraction, semanticEvidenceStageReporting} {
 		if !seen[stage] {
 			t.Fatalf("category %q production trace did not execute stage %q", category, stage)
 		}
-		stages = append(stages, soundnessevidence.ExecutionStage(stage))
+		stages = append(stages, stage)
 	}
 	return stages
 }
@@ -431,7 +339,7 @@ func (recorder *semanticEvidenceTraceRecorder) stagesForCase(
 	t *testing.T,
 	category,
 	caseID string,
-) []soundnessevidence.ExecutionStage {
+) []string {
 	t.Helper()
 
 	featureID, owner, route := semanticEvidenceRouteIdentity(t, category)
@@ -443,12 +351,12 @@ func (recorder *semanticEvidenceTraceRecorder) stagesForCase(
 			seen[event.Stage] = true
 		}
 	}
-	stages := make([]soundnessevidence.ExecutionStage, 0, 2)
+	stages := make([]string, 0, 2)
 	for _, stage := range []string{semanticEvidenceStageSourceExtraction, semanticEvidenceStageReporting} {
 		if !seen[stage] {
 			t.Fatalf("category %q case %q production trace did not execute stage %q", category, caseID, stage)
 		}
-		stages = append(stages, soundnessevidence.ExecutionStage(stage))
+		stages = append(stages, stage)
 	}
 	return stages
 }
@@ -513,102 +421,6 @@ func requireOracleEntries(
 		diagnostics += count
 	}
 	return diagnostics
-}
-
-func semanticEvidenceRegistrations(t *testing.T) map[string]soundnessevidence.Registration {
-	t.Helper()
-
-	registry, err := soundnessevidence.LoadRegistry(
-		t.Context(),
-		filepath.Join(goplintModuleRootPath(), "spec", "semantic-evidence.v2.json"),
-	)
-	if err != nil {
-		t.Fatalf("LoadRegistry() error: %v", err)
-	}
-	registrations := make(map[string]soundnessevidence.Registration, len(registry.Registrations))
-	for _, registration := range registry.Registrations {
-		registrations[registration.ID] = registration
-	}
-	return registrations
-}
-
-func emitExecutedSemanticObservation(
-	t *testing.T,
-	registration soundnessevidence.Registration,
-	cases []soundnessevidence.SemanticCase,
-) {
-	t.Helper()
-
-	if subgateID := os.Getenv(soundnessevidence.EnvSubgateID); subgateID != "" && subgateID != registration.ProducerID {
-		return
-	}
-	emitSemanticObservation(t, semanticObservationFromCases(
-		t,
-		registration.ID,
-		registration.ProducerID,
-		registration.TestID,
-		cases,
-	))
-}
-
-func semanticCatalogCase(
-	registration soundnessevidence.Registration,
-	caseID string,
-	properties []string,
-) soundnessevidence.SemanticCase {
-	return soundnessevidence.SemanticCase{
-		ID:        caseID,
-		Category:  registration.Category,
-		Layer:     registration.Layer,
-		FeatureID: registration.FeatureID,
-		Boundary:  registration.Boundary,
-		ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-			soundnessevidence.BoundaryCatalogValidation,
-		),
-		Outcome:    registration.Expected.Outcome,
-		Properties: slices.Clone(properties),
-		Dimensions: []string{registration.FeatureID},
-	}
-}
-
-func semanticOracleCases(
-	t *testing.T,
-	registration soundnessevidence.Registration,
-	execution semanticProductionExecution,
-	diagnosticCategory,
-	idPrefix string,
-	entries []semanticOracleEntry,
-	properties []string,
-) []soundnessevidence.SemanticCase {
-	t.Helper()
-
-	cases := make([]soundnessevidence.SemanticCase, 0, len(entries))
-	for _, entry := range entries {
-		caseKey := entry.Fixture + "\x00" + entry.Symbol
-		cases = append(cases, soundnessevidence.SemanticCase{
-			ID:        idPrefix + "/" + entry.Fixture + "/" + entry.Symbol,
-			Category:  registration.Category,
-			Layer:     registration.Layer,
-			FeatureID: registration.FeatureID,
-			Boundary:  registration.Boundary,
-			ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-				soundnessevidence.BoundaryProductionAnalyzer,
-			),
-			Outcome:         registration.Expected.Outcome,
-			DiagnosticCount: execution.hits[diagnosticCategory][caseKey],
-			Stages: execution.traces.stagesForCase(
-				t,
-				registration.Category,
-				entry.Fixture,
-			),
-			Properties: slices.Clone(properties),
-			Dimensions: []string{registration.FeatureID},
-		})
-	}
-	slices.SortFunc(cases, func(left, right soundnessevidence.SemanticCase) int {
-		return strings.Compare(left.ID, right.ID)
-	})
-	return cases
 }
 
 func semanticRulesByCategory(catalog semanticRuleCatalog) map[string]semanticRuleSpec {

@@ -19,8 +19,16 @@ import (
 	"golang.org/x/tools/go/ast/inspector"
 
 	"github.com/invowk/goplint/internal/protocoloracle"
-	"github.com/invowk/goplint/internal/soundnessevidence"
-	"github.com/invowk/goplint/internal/soundnessgate"
+)
+
+const (
+	stageSourceExtraction  = "source-extraction"
+	stageIdentity          = "identity"
+	stageGraphConstruction = "graph-construction"
+	stagePropagation       = "propagation"
+	stageRefinement        = "refinement"
+	stageAggregation       = "aggregation"
+	stageReporting         = "reporting"
 )
 
 type generatedAnalyzerResult struct {
@@ -86,7 +94,7 @@ type generatedIdentityComparison struct {
 }
 
 type generatedExecutionTrace struct {
-	stages     map[soundnessevidence.ExecutionStage]bool
+	stages     map[string]bool
 	dimensions map[string]bool
 	properties map[string]bool
 }
@@ -165,9 +173,9 @@ func TestGeneratedAnalyzerDiagnosticAggregationClearsDominatedReason(t *testing.
 	}
 }
 
-func (trace *generatedExecutionTrace) addStage(stage soundnessevidence.ExecutionStage) {
+func (trace *generatedExecutionTrace) addStage(stage string) {
 	if trace.stages == nil {
-		trace.stages = make(map[soundnessevidence.ExecutionStage]bool)
+		trace.stages = make(map[string]bool)
 	}
 	trace.stages[stage] = true
 }
@@ -206,17 +214,17 @@ func (trace *generatedExecutionTrace) merge(other generatedExecutionTrace) {
 	}
 }
 
-func (trace generatedExecutionTrace) orderedStages() []soundnessevidence.ExecutionStage {
-	order := []soundnessevidence.ExecutionStage{
-		soundnessevidence.StageSourceExtraction,
-		soundnessevidence.StageIdentity,
-		soundnessevidence.StageGraphConstruction,
-		soundnessevidence.StagePropagation,
-		soundnessevidence.StageRefinement,
-		soundnessevidence.StageAggregation,
-		soundnessevidence.StageReporting,
+func (trace generatedExecutionTrace) orderedStages() []string {
+	order := []string{
+		stageSourceExtraction,
+		stageIdentity,
+		stageGraphConstruction,
+		stagePropagation,
+		stageRefinement,
+		stageAggregation,
+		stageReporting,
 	}
-	stages := make([]soundnessevidence.ExecutionStage, 0, len(trace.stages))
+	stages := make([]string, 0, len(trace.stages))
 	for _, stage := range order {
 		if trace.stages[stage] {
 			stages = append(stages, stage)
@@ -245,7 +253,7 @@ func sortedTraceKeys(values map[string]bool) []string {
 func requireGeneratedTrace(
 	t testing.TB,
 	trace generatedExecutionTrace,
-	wantStages []soundnessevidence.ExecutionStage,
+	wantStages []string,
 	wantProperties []string,
 	wantDimensions []string,
 ) {
@@ -316,7 +324,7 @@ func TestProtocolOracleGeneratedGoEndToEnd(t *testing.T) {
 		)
 		t.Fatalf("LoadBoundsManifest() error: %v", err)
 	}
-	programObservations := make([]soundnessgate.ObservedMember, 0, manifest.ExpectedProgramCount)
+	programCount := 0
 	comparisonCounts := generatedComparisonCounts{}
 	profile := manifest.Blocking
 	for shard := range profile.Shards {
@@ -324,10 +332,7 @@ func TestProtocolOracleGeneratedGoEndToEnd(t *testing.T) {
 			counts, compareErr := compareGeneratedGoProgram(t, program, manifest.Blocking.MaxStates, "")
 			comparisonCounts.add(counts)
 			if compareErr == nil {
-				programObservations = append(programObservations, soundnessgate.ObservedMember{
-					PopulationID: "generated-programs",
-					MemberID:     program.CaseID,
-				})
+				programCount++
 			}
 			return compareErr
 		})
@@ -339,17 +344,15 @@ func TestProtocolOracleGeneratedGoEndToEnd(t *testing.T) {
 		t,
 		"oracle-bounds/blocking-program-count",
 		mutationGuardState("blocking-generated-program-count", strconv.Itoa(manifest.ExpectedProgramCount)),
-		mutationGuardState("blocking-generated-program-count", strconv.Itoa(len(programObservations))),
+		mutationGuardState("blocking-generated-program-count", strconv.Itoa(programCount)),
 	)
-	if len(programObservations) != manifest.ExpectedProgramCount || len(programObservations) < profile.MinimumPrograms {
-		t.Fatalf("end-to-end generated corpus count = %d, want %d and at least %d", len(programObservations), manifest.ExpectedProgramCount, profile.MinimumPrograms)
+	if programCount != manifest.ExpectedProgramCount || programCount < profile.MinimumPrograms {
+		t.Fatalf("end-to-end generated corpus count = %d, want %d and at least %d", programCount, manifest.ExpectedProgramCount, profile.MinimumPrograms)
 	}
-	perturbations := detectGeneratedGoPerturbations(t, manifest)
+	detectGeneratedGoPerturbations(t, manifest)
 	if comparisonCounts.ViolationCases == 0 || comparisonCounts.InconclusiveCases == 0 {
 		t.Fatalf("generated analyzer outcomes are vacuous: %+v", comparisonCounts)
 	}
-	observations := slices.Concat(programObservations, perturbations)
-	emitSoundnessSubgateReport(t, observedPopulations(t, observations))
 }
 
 func TestProtocolOracleGeneratedGoPerturbationsAreDetected(t *testing.T) {
@@ -359,7 +362,7 @@ func TestProtocolOracleGeneratedGoPerturbationsAreDetected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadBoundsManifest() error: %v", err)
 	}
-	_ = detectGeneratedGoPerturbations(t, manifest)
+	detectGeneratedGoPerturbations(t, manifest)
 }
 
 func TestGeneratedAnalyzerEvidenceCorruptionEntersBeforeCheckingAndAggregation(t *testing.T) {
@@ -413,7 +416,7 @@ func TestGeneratedAnalyzerEvidenceCorruptionEntersBeforeCheckingAndAggregation(t
 func detectGeneratedGoPerturbations(
 	t *testing.T,
 	manifest protocoloracle.BoundsManifest,
-) []soundnessgate.ObservedMember {
+) {
 	t.Helper()
 
 	programs := make(map[string]protocoloracle.Program)
@@ -439,7 +442,6 @@ func detectGeneratedGoPerturbations(
 		{name: "summary evidence", caseID: "scenario/matched-return", perturbation: perturbSummary},
 		{name: "reason evidence", caseID: "scenario/post-validation-unknown", perturbation: perturbReason},
 	}
-	observations := make([]soundnessgate.ObservedMember, 0, len(tests))
 	for _, test := range tests {
 		program, ok := programs[test.caseID]
 		if !ok {
@@ -459,12 +461,7 @@ func detectGeneratedGoPerturbations(
 			t.Errorf("%s perturbation mismatch was attributed to %s", test.perturbation, mismatch.perturbation)
 			continue
 		}
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "perturbations",
-			MemberID:     test.name,
-		})
 	}
-	return observations
 }
 
 func compareGeneratedGoProgram(
@@ -669,7 +666,7 @@ func runGeneratedGoAnalyzerWithPerturbationErr(
 	trace := generatedExecutionTrace{}
 	pipeline := generatedAnalyzerPipelineTrace{}
 	pipeline.add(generatedPipelineParsing, generatedPipelineTyping)
-	trace.addStage(soundnessevidence.StageSourceExtraction)
+	trace.addStage(stageSourceExtraction)
 	harness := newAnalyzerHarness()
 	var evidenceInjection *generatedEvidenceInjectionControl
 	if isGeneratedEvidencePerturbation(perturbation) {
@@ -697,7 +694,7 @@ func runGeneratedGoAnalyzerWithPerturbationErr(
 	pass.ResultOf = map[*analysis.Analyzer]any{inspect.Analyzer: inspector.New(pass.Files)}
 	pass.Report = func(diagnostic analysis.Diagnostic) {
 		diagnostics = append(diagnostics, diagnostic)
-		trace.addStage(soundnessevidence.StageReporting)
+		trace.addStage(stageReporting)
 		pipeline.add(generatedPipelineReporting)
 	}
 	pass.ImportObjectFact = func(types.Object, analysis.Fact) bool { return false }
@@ -718,13 +715,13 @@ func runGeneratedGoAnalyzerWithPerturbationErr(
 	for _, diagnostic := range diagnostics {
 		aggregateGeneratedAnalyzerDiagnostic(&result, diagnostic)
 	}
-	if result.Trace.stages[soundnessevidence.StageGraphConstruction] {
+	if result.Trace.stages[stageGraphConstruction] {
 		result.Pipeline.add(generatedPipelineGraph)
 	}
-	if result.Trace.stages[soundnessevidence.StagePropagation] {
+	if result.Trace.stages[stagePropagation] {
 		result.Pipeline.add(generatedPipelinePropagation)
 	}
-	if result.Trace.stages[soundnessevidence.StageAggregation] {
+	if result.Trace.stages[stageAggregation] {
 		result.Pipeline.add(generatedPipelineAggregation)
 	}
 	if evidenceInjection != nil && !evidenceInjection.applied {
@@ -756,18 +753,18 @@ func aggregateGeneratedAnalyzerDiagnostic(result *generatedAnalyzerResult, diagn
 func addGeneratedDiagnosticStages(trace *generatedExecutionTrace, diagnostic analysis.Diagnostic) {
 	// A category-specific cast diagnostic can only be emitted after production
 	// resolves the conversion and its obligation to one tracked identity.
-	trace.addStage(soundnessevidence.StageIdentity)
-	trace.addStage(soundnessevidence.StagePropagation)
-	trace.addStage(soundnessevidence.StageAggregation)
+	trace.addStage(stageIdentity)
+	trace.addStage(stagePropagation)
+	trace.addStage(stageAggregation)
 	if FindingMetaFromDiagnosticURL(diagnostic.URL, "cfg_witness_kind") != "" ||
 		FindingMetaFromDiagnosticURL(diagnostic.URL, "cfg_witness_call_chain") != "" ||
 		FindingMetaFromDiagnosticURL(diagnostic.URL, "cfg_tabulation_path_edges") != "" {
-		trace.addStage(soundnessevidence.StageGraphConstruction)
+		trace.addStage(stageGraphConstruction)
 	}
 	if FindingMetaFromDiagnosticURL(diagnostic.URL, "cfg_refinement_iterations") != "" ||
 		FindingMetaFromDiagnosticURL(diagnostic.URL, "cfg_refinement_status") != "" ||
 		FindingMetaFromDiagnosticURL(diagnostic.URL, "cfg_feasibility_engine") != "" {
-		trace.addStage(soundnessevidence.StageRefinement)
+		trace.addStage(stageRefinement)
 	}
 }
 

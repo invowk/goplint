@@ -6,14 +6,11 @@ import (
 	"go/types"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/analysis/passes/inspect"
 	"golang.org/x/tools/go/ast/inspector"
-
-	"github.com/invowk/goplint/internal/soundnessevidence"
 )
 
 var nonCastEvidenceCategories = []string{
@@ -211,7 +208,7 @@ func runFocusedCategorySourceAnalyzer(
 	featureID := semanticFeatureForCategory(t, category)
 	harness.state.semanticEvidenceObserver = func(event semanticEvidenceTraceEvent) {
 		if event.FeatureID == featureID {
-			result.trace.addStage(soundnessevidence.ExecutionStage(event.Stage))
+			result.trace.addStage(event.Stage)
 		}
 	}
 	pass.Analyzer = harness.Analyzer
@@ -244,57 +241,18 @@ func runCategoryGeneratedNonCastEvidence(t *testing.T) {
 			execution := executeNonCastCategoryEvidence(t, category, false)
 			oracle := semanticOraclesByCategory(mustLoadSemanticRuleCatalog(t))[category]
 			featureID := semanticFeatureForCategory(t, category)
-			properties := []string{"boundary-oracle-compared", "production-analyzer-executed"}
-			dimensions := sortedStringsTest(featureID, "oracle-outcomes")
-			cases := nonCastOracleSemanticCases(
-				t,
-				category,
-				soundnessevidence.LayerGenerated,
-				soundnessevidence.BoundaryIndependentOracle,
-				soundnessevidence.OutcomeModelAgrees,
-				execution,
-				category,
-				"must-report",
-				oracle.MustReport,
-				properties,
-				dimensions,
-			)
-			cases = append(cases, nonCastOracleSemanticCases(
-				t,
-				category,
-				soundnessevidence.LayerGenerated,
-				soundnessevidence.BoundaryIndependentOracle,
-				soundnessevidence.OutcomeModelAgrees,
-				execution,
-				category,
-				"must-not-report",
-				oracle.MustNotReport,
-				properties,
-				dimensions,
-			)...)
-			cases = append(cases, nonCastOracleSemanticCases(
-				t,
-				category,
-				soundnessevidence.LayerGenerated,
-				soundnessevidence.BoundaryIndependentOracle,
-				soundnessevidence.OutcomeModelAgrees,
-				execution,
-				semanticInconclusiveCategory(category),
-				"must-be-inconclusive",
-				oracle.MustBeInconclusive,
-				properties,
-				dimensions,
-			)...)
-			slices.SortFunc(cases, func(left, right soundnessevidence.SemanticCase) int {
-				return strings.Compare(left.ID, right.ID)
-			})
-			emitSemanticObservation(t, semanticObservationFromCases(
-				t,
-				category+"."+string(soundnessevidence.LayerGenerated),
-				"",
-				t.Name(),
-				cases,
-			))
+			if execution.cases == 0 || featureID == "" {
+				t.Fatalf("category %q generated oracle produced no cases", category)
+			}
+			for _, entry := range oracle.MustReport {
+				execution.production.traces.stagesForCase(t, category, entry.Fixture)
+			}
+			for _, entry := range oracle.MustNotReport {
+				execution.production.traces.stagesForCase(t, category, entry.Fixture)
+			}
+			for _, entry := range oracle.MustBeInconclusive {
+				execution.production.traces.stagesForCase(t, category, entry.Fixture)
+			}
 		})
 	}
 }
@@ -327,36 +285,13 @@ func runCategoryMetamorphicNonCastEvidence(t *testing.T) {
 			requireGeneratedTrace(
 				t,
 				trace,
-				[]soundnessevidence.ExecutionStage{
-					soundnessevidence.StageSourceExtraction,
-					soundnessevidence.StageReporting,
+				[]string{
+					stageSourceExtraction,
+					stageReporting,
 				},
 				[]string{"production-analyzer-executed", "relation-checked"},
 				sortedStringsTest(semanticFeatureForCategory(t, category), "relations"),
 			)
-			caseRecord := soundnessevidence.SemanticCase{
-				ID:        relation.id,
-				Category:  category,
-				Layer:     soundnessevidence.LayerMetamorphic,
-				FeatureID: semanticFeatureForCategory(t, category),
-				Boundary:  soundnessevidence.BoundaryMetamorphicAnalyzer,
-				ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-					soundnessevidence.BoundaryMetamorphicAnalyzer,
-					soundnessevidence.BoundaryProductionAnalyzer,
-				),
-				Outcome:         soundnessevidence.OutcomeRelationPreserved,
-				DiagnosticCount: base.diagnostics + transformed.diagnostics,
-				Stages:          trace.orderedStages(),
-				Properties:      trace.sortedProperties(),
-				Dimensions:      trace.sortedDimensions(),
-			}
-			emitSemanticObservation(t, semanticObservationFromCases(
-				t,
-				category+"."+string(soundnessevidence.LayerMetamorphic),
-				"",
-				t.Name(),
-				[]soundnessevidence.SemanticCase{caseRecord},
-			))
 		})
 	}
 }
@@ -393,40 +328,7 @@ func runCategoryFuzzSeedNonCastEvidence(t *testing.T) {
 					decoded.Symbol,
 				)
 			}
-			properties := []string{"decoded-structure-matched-category", "independent-property-checked"}
-			dimensions := sortedStringsTest(
-				semanticFeatureForCategory(t, category),
-				"historical-counterexamples",
-				"seed-structures",
-			)
-			caseRecord := soundnessevidence.SemanticCase{
-				ID:        entry.SeedDigest,
-				Category:  category,
-				Layer:     soundnessevidence.LayerFuzz,
-				FeatureID: semanticFeatureForCategory(t, category),
-				Boundary:  soundnessevidence.BoundaryFuzzDecoder,
-				ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-					soundnessevidence.BoundaryFuzzDecoder,
-					soundnessevidence.BoundaryIndependentOracle,
-					soundnessevidence.BoundaryProductionAnalyzer,
-				),
-				Outcome:         soundnessevidence.OutcomePropertyDetected,
-				DiagnosticCount: diagnostics,
-				Stages: execution.production.traces.stagesForCase(
-					t,
-					category,
-					decoded.Fixture,
-				),
-				Properties: properties,
-				Dimensions: dimensions,
-			}
-			emitSemanticObservation(t, semanticObservationFromCases(
-				t,
-				category+"."+string(soundnessevidence.LayerFuzz),
-				"",
-				t.Name(),
-				[]soundnessevidence.SemanticCase{caseRecord},
-			))
+			_ = execution.production.traces.stagesForCase(t, category, decoded.Fixture)
 		})
 	}
 }
@@ -463,20 +365,20 @@ func executeNonCastCategoryEvidence(t *testing.T, category string, reverseFixtur
 			if result.Err != nil {
 				t.Fatalf("category %q fixture %q analysis error: %v", category, fixture, result.Err)
 			}
-			execution.trace.addStage(soundnessevidence.StageSourceExtraction)
+			execution.trace.addStage(stageSourceExtraction)
 			spansByFile := collectFunctionSpans(result.Pass)
 			for _, diagnostic := range result.Diagnostics {
 				symbol, ok := symbolNameForDiagnostic(result.Pass.Fset, spansByFile, diagnostic.Pos)
 				if !ok {
 					continue
 				}
-				execution.trace.addStage(soundnessevidence.StageIdentity)
+				execution.trace.addStage(stageIdentity)
 				if execution.production.hits[diagnostic.Category] == nil {
 					execution.production.hits[diagnostic.Category] = make(map[string]int)
 				}
 				execution.production.hits[diagnostic.Category][fixture+"\x00"+symbol]++
 				if diagnostic.Category == category || diagnostic.Category == semanticInconclusiveCategory(category) {
-					execution.trace.addStage(soundnessevidence.StageReporting)
+					execution.trace.addStage(stageReporting)
 					addGeneratedDiagnosticStages(&execution.trace, diagnostic)
 					execution.observeDiagnosticEvidence(diagnostic)
 				}
@@ -498,10 +400,10 @@ func executeNonCastCategoryEvidence(t *testing.T, category string, reverseFixtur
 	execution.facts += execution.cases
 	execution.diagnostics = positive + uncertainty
 	if execution.cases > 0 {
-		execution.trace.addStage(soundnessevidence.StageAggregation)
+		execution.trace.addStage(stageAggregation)
 	}
 	if execution.diagnostics > 0 {
-		execution.trace.addStage(soundnessevidence.StagePropagation)
+		execution.trace.addStage(stagePropagation)
 	}
 	return execution
 }
@@ -544,49 +446,4 @@ func sortedStringsTest(values ...string) []string {
 	result := slices.Clone(values)
 	slices.Sort(result)
 	return result
-}
-
-func nonCastOracleSemanticCases(
-	t *testing.T,
-	category string,
-	layer soundnessevidence.Layer,
-	boundary soundnessevidence.Boundary,
-	outcome soundnessevidence.Outcome,
-	execution nonCastCategoryExecution,
-	diagnosticCategory,
-	idPrefix string,
-	entries []semanticOracleEntry,
-	properties,
-	dimensions []string,
-) []soundnessevidence.SemanticCase {
-	t.Helper()
-
-	cases := make([]soundnessevidence.SemanticCase, 0, len(entries))
-	for _, entry := range entries {
-		caseKey := entry.Fixture + "\x00" + entry.Symbol
-		cases = append(cases, soundnessevidence.SemanticCase{
-			ID:        idPrefix + "/" + entry.Fixture + "/" + entry.Symbol,
-			Category:  category,
-			Layer:     layer,
-			FeatureID: semanticFeatureForCategory(t, category),
-			Boundary:  boundary,
-			ExecutedBoundaries: soundnessevidence.CanonicalBoundaries(
-				boundary,
-				soundnessevidence.BoundaryProductionAnalyzer,
-			),
-			Outcome:         outcome,
-			DiagnosticCount: execution.production.hits[diagnosticCategory][caseKey],
-			Stages: execution.production.traces.stagesForCase(
-				t,
-				category,
-				entry.Fixture,
-			),
-			Properties: slices.Clone(properties),
-			Dimensions: slices.Clone(dimensions),
-		})
-	}
-	slices.SortFunc(cases, func(left, right soundnessevidence.SemanticCase) int {
-		return strings.Compare(left.ID, right.ID)
-	})
-	return cases
 }

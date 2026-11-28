@@ -5,18 +5,22 @@
 package repositoryaudit
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/invowk/goplint/goplint"
-	"github.com/invowk/goplint/internal/soundnessevidence"
 )
+
+var sha256DigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
 
 const (
 	// FormatVersion is the supported repository-audit result format.
@@ -228,7 +232,7 @@ func (result Result) CalculateID() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("encode repository audit identity: %w", err)
 	}
-	return soundnessevidence.DigestBytes(data), nil
+	return digestBytes(data), nil
 }
 
 // NormalizedJSON removes permitted execution timing variance while retaining
@@ -261,7 +265,7 @@ func (result Result) Validate() error {
 		"semantic manifest": result.Inputs.SemanticManifestDigest,
 		"command":           result.Inputs.CommandDigest, "package census": result.Packages.Digest,
 	} {
-		if err := soundnessevidence.ValidateDigest("repository audit "+name+" digest", digest); err != nil {
+		if err := validateDigest("repository audit "+name+" digest", digest); err != nil {
 			return fmt.Errorf("validate repository audit %s digest: %w", name, err)
 		}
 	}
@@ -428,7 +432,19 @@ func digestValue(value any) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("encode repository audit digest input: %w", err)
 	}
-	return soundnessevidence.DigestBytes(data), nil
+	return digestBytes(data), nil
+}
+
+func digestBytes(data []byte) string {
+	digest := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(digest[:])
+}
+
+func validateDigest(name, digest string) error {
+	if !sha256DigestPattern.MatchString(digest) {
+		return fmt.Errorf("%s %q is not a canonical SHA-256 digest", name, digest)
+	}
+	return nil
 }
 
 func cloneMap(source map[string]string) map[string]string {

@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/invowk/goplint/internal/protocoloracle"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 const (
@@ -52,7 +51,7 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 	type shardResult struct {
 		counts       generatedComparisonCounts
 		fingerprints []string
-		observations []soundnessgate.ObservedMember
+		count        int
 		err          error
 	}
 	shardResults := make([]shardResult, len(shards))
@@ -81,10 +80,6 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 					}
 					out.counts.add(counts)
 					out.fingerprints = append(out.fingerprints, program.Fingerprint())
-					out.observations = append(out.observations, soundnessgate.ObservedMember{
-						PopulationID: "generated-programs",
-						MemberID:     program.Fingerprint(),
-					})
 					shardCount++
 					return nil
 				})
@@ -96,6 +91,7 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 					shardResults[idx].err = fmt.Errorf("scheduled shard %d count = %d, want derived nonzero count %d", shard, shardCount, expected)
 					continue
 				}
+				out.count = shardCount
 				shardResults[idx] = out
 			}
 		})
@@ -105,7 +101,6 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 	programCount := 0
 	comparisonCounts := generatedComparisonCounts{}
 	scheduledFingerprints := make(map[string]bool)
-	programObservations := make([]soundnessgate.ObservedMember, 0, profile.ExpectedProgramCount)
 	for _, res := range shardResults {
 		if res.err != nil {
 			t.Fatal(res.err)
@@ -114,8 +109,7 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 		for _, fp := range res.fingerprints {
 			scheduledFingerprints[fp] = true
 		}
-		programObservations = append(programObservations, res.observations...)
-		programCount += len(res.observations)
+		programCount += res.count
 	}
 	if shardValue != "" {
 		return
@@ -141,18 +135,4 @@ func TestProtocolOracleScheduledGeneratedGo(t *testing.T) {
 	if comparisonCounts.ViolationCases == 0 || comparisonCounts.InconclusiveCases == 0 {
 		t.Fatalf("scheduled analyzer outcomes are vacuous: %+v", comparisonCounts)
 	}
-	observations := programObservations
-	if comparisonCounts.ViolationCases > 0 {
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "protocol-categories",
-			MemberID:     "violation",
-		})
-	}
-	if comparisonCounts.InconclusiveCases > 0 {
-		observations = append(observations, soundnessgate.ObservedMember{
-			PopulationID: "protocol-categories",
-			MemberID:     "inconclusive",
-		})
-	}
-	emitSoundnessSubgateReport(t, observedPopulations(t, observations))
 }

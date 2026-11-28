@@ -1,5 +1,4 @@
-# goplint - a go/analysis linter enforcing DDD Value Type conventions,
-# with a formally-gated soundness assurance harness.
+# goplint - a go/analysis linter enforcing DDD Value Type conventions.
 
 GOCMD ?= go
 GOBUILD := $(GOCMD) build
@@ -37,15 +36,14 @@ lint-linters:
 .PHONY: build-goplint
 build-goplint: $(BUILD_DIR)
 	@echo "Building goplint..."
-	# -buildvcs=false -trimpath keep the binary bit-reproducible across
-	# checkouts: VCS stamping differs between full and shallow clones, and
-	# the repository-audit input binding digests this exact binary, so the
-	# distributed plan producer and every worker must build identical bits.
 	$(GOBUILD) -buildvcs=false -trimpath -o $(BUILD_DIR)/goplint .
 
-.PHONY: test
+.PHONY: test test-race
 test:
-	$(GOCMD) test -count=1 -timeout=25m ./...
+	$(GOCMD) test -count=1 -timeout=15m ./...
+
+test-race:
+	$(GOCMD) test -race -count=1 -timeout=20m ./...
 
 # ---------------------------------------------------------------------------
 # Self-scan (dogfood): goplint applied to its own module
@@ -67,157 +65,54 @@ check-types-all-json: build-goplint
 	./$(BUILD_DIR)/goplint -check-all -json -config=exceptions.toml ./... 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
-# Soundness-assurance gates
+# Soundness-assurance gates (6 non-overlapping gates)
 # ---------------------------------------------------------------------------
 
-.PHONY: check-goplint-soundness check-goplint-soundness-routed check-goplint-docs check-goplint-soundness-consumer check-goplint-soundness-harness check-goplint-harness-parity check-goplint-module-tests check-goplint-soundness-core check-goplint-soundness-semantic check-goplint-soundness-complete generate-goplint-clean-tree-evidence generate-goplint-clean-tree-evidence-reusing rebind-goplint-clean-tree-evidence check-goplint-clean-tree-evidence check-goplint-clean-tree-evidence-allowing-reuse check-goplint-mutation-kernel-coverage check-goplint-gate-contract check-goplint-production-integration check-goplint-counterexamples check-goplint-architecture check-goplint-catalog check-semantic-spec check-goplint-protocol-oracle check-goplint-protocol-oracle-scheduled check-goplint-end-to-end-oracle check-goplint-fuzz-seeds check-goplint-fuzz-scheduled check-goplint-targeted-mutation check-goplint-determinism check-cfg-refinement check-goplint-race-repeat update-goplint-race-repeat-timings check-goplint-repository-audit check-goplint-full-scan check-goplint-performance-smoke check-goplint-benchmarks
-check-goplint-soundness: check-goplint-soundness-routed
-
-check-goplint-soundness-routed:
-	./scripts/check-routed-soundness.sh
-
-check-goplint-docs:
-	$(GOCMD) run ./cmd/docs-guard -root .
-
-check-goplint-soundness-consumer:
-	$(GOCMD) run ./cmd/soundness-gate -root . -manifest spec/soundness-gate.v1.json -profile consumer
-
-check-goplint-soundness-harness:
-	$(GOCMD) run ./cmd/soundness-gate -root . -manifest spec/soundness-gate.v1.json -profile harness
-
-check-goplint-harness-parity:
-	$(GOCMD) run ./cmd/harness-parity
-
-check-goplint-module-tests:
-	./scripts/check-module-tests.sh
-
-check-goplint-soundness-core: check-goplint-soundness-semantic
-
-check-goplint-soundness-semantic:
-	$(GOCMD) run ./cmd/soundness-gate -root . -manifest spec/soundness-gate.v1.json -profile semantic
-
-check-goplint-soundness-complete:
-	$(GOCMD) run ./cmd/soundness-gate -root . -manifest spec/soundness-gate.v1.json -profile complete
-
-generate-goplint-clean-tree-evidence:
-	$(GOCMD) run ./cmd/clean-tree-evidence -root . -paths testdata/gates/clean-tree-v5.paths -plan testdata/gates/clean-tree-v5.json -evidence testdata/gates/clean-tree-run.v5.json
-
-# Generate the retained record from an aggregate report the caller already
-# produced for this exact tree, instead of re-executing the semantic profile
-# inside the synthetic worktree. The report is named explicitly through
-# GOPLINT_CLEAN_TREE_REUSE_REPORT (never inherited from an exported
-# GOPLINT_SOUNDNESS_REPORT_PATH, which would collide with the exclusive report
-# writer of every later aggregate run). Reuse is a separate target so an
-# exported report path can never silently change what the default generation
-# target does, the record it writes carries reused provenance, and the default
-# freshness verifier refuses that record: this is a local iteration aid only.
-generate-goplint-clean-tree-evidence-reusing:
-	@test -n "$(GOPLINT_CLEAN_TREE_REUSE_REPORT)" || { \
-		echo "set GOPLINT_CLEAN_TREE_REUSE_REPORT to the absolute aggregate report (plus its .binding.json companion) retained by the semantic run over this exact tree"; \
-		exit 1; \
-	}
-	@test -z "$(GOPLINT_SOUNDNESS_REPORT_PATH)" || { \
-		echo "GOPLINT_SOUNDNESS_REPORT_PATH is still exported: every later aggregate run (including check-goplint-soundness-complete) would fail on the existing file after burning its full runtime."; \
-		echo "Unset it now and pass the report explicitly: unset GOPLINT_SOUNDNESS_REPORT_PATH; make generate-goplint-clean-tree-evidence-reusing GOPLINT_CLEAN_TREE_REUSE_REPORT=<path>"; \
-		exit 1; \
-	}
-	$(GOCMD) run ./cmd/clean-tree-evidence -root . -paths testdata/gates/clean-tree-v5.paths -plan testdata/gates/clean-tree-v5.json -evidence testdata/gates/clean-tree-run.v5.json -reuse-aggregate-report "$(GOPLINT_CLEAN_TREE_REUSE_REPORT)"
-
-rebind-goplint-clean-tree-evidence:
-	$(GOCMD) run ./cmd/clean-tree-evidence -rebind -root . -paths testdata/gates/clean-tree-v5.paths -plan testdata/gates/clean-tree-v5.json -evidence testdata/gates/clean-tree-run.v5.json
-
-check-goplint-clean-tree-evidence:
-	$(GOCMD) run ./cmd/check-clean-tree-evidence -root . -paths testdata/gates/clean-tree-v5.paths -plan testdata/gates/clean-tree-v5.json -evidence testdata/gates/clean-tree-run.v5.json
-
-# Local-iteration verification that also accepts a reused-aggregate record.
-# This makes no completion or release claim: the aggregate populations behind
-# such a record were never re-executed under the verifier.
-check-goplint-clean-tree-evidence-allowing-reuse:
-	$(GOCMD) run ./cmd/check-clean-tree-evidence -root . -paths testdata/gates/clean-tree-v5.paths -plan testdata/gates/clean-tree-v5.json -evidence testdata/gates/clean-tree-run.v5.json -allow-reused-aggregate
-
-check-goplint-mutation-kernel-coverage:
-	$(GOCMD) run ./cmd/mutation-kernel-coverage -root . -manifest testdata/subgates/mutation-kernel-coverage.v1.json
-
-check-goplint-gate-contract:
-	./scripts/check-aggregate-contract.sh
-
-check-goplint-production-integration:
-	./scripts/check-production-integration.sh
-
-check-goplint-counterexamples:
-	./scripts/check-counterexamples.sh
-
-check-goplint-architecture:
-	./scripts/check-production-architecture.sh
-
-check-goplint-catalog: check-semantic-spec
-
-check-semantic-spec:
-	./scripts/check-semantic-spec.sh
-
-check-goplint-protocol-oracle:
-	./scripts/check-protocol-oracle.sh
+.PHONY: check-goplint-soundness check-goplint-protocol-oracle-scheduled check-goplint-determinism check-goplint-targeted-mutation check-goplint-dogfood check-goplint-benchmarks check-baseline check-goplint-exceptions update-baseline
+check-goplint-soundness: \
+	test-race \
+	check-goplint-protocol-oracle-scheduled \
+	check-goplint-determinism \
+	check-goplint-targeted-mutation \
+	check-goplint-dogfood \
+	check-goplint-benchmarks
 
 check-goplint-protocol-oracle-scheduled:
-	./scripts/check-protocol-oracle-scheduled.sh
-
-check-goplint-end-to-end-oracle:
-	./scripts/check-protocol-oracle-e2e.sh
-
-check-goplint-fuzz-seeds:
-	./scripts/check-fuzz-seeds.sh
-
-check-goplint-fuzz-scheduled:
-	./scripts/check-fuzz-scheduled.sh
-
-check-goplint-targeted-mutation:
-	$(GOCMD) run ./cmd/targeted-mutation -profile testdata/mutation/profiles/blocking-v2.json
+	GOPLINT_PROTOCOL_ORACLE_PROFILE=scheduled $(GOCMD) test -count=1 -timeout=15m ./goplint -run '^TestProtocolOracleScheduledGeneratedGo$$'
 
 check-goplint-determinism:
 	./scripts/check-protocol-determinism.sh
 
-check-cfg-refinement:
-	./scripts/check-cfg-refinement.sh
+check-goplint-targeted-mutation:
+	$(GOCMD) run ./cmd/targeted-mutation -profile testdata/mutation/profiles/blocking-v2.json
 
-check-goplint-race-repeat:
-	./scripts/check-race-repeat.sh
-
-update-goplint-race-repeat-timings:
-	$(GOCMD) run ./cmd/race-repeat-timings -samples 3 -output spec/goplint-test-timings.v1.json
-
-check-goplint-repository-audit: build-goplint
-	$(GOCMD) run ./cmd/repository-audit -mode produce
-	$(GOCMD) run ./cmd/subgate-report -observation repository-scans=canonical-superset-audit
-
-check-goplint-full-scan: build-goplint
-	$(GOCMD) run ./cmd/repository-audit -mode full-scan
-	$(GOCMD) run ./cmd/subgate-report -observation repository-scans=baseline-production-scan
-
-check-goplint-performance-smoke:
-	./scripts/check-performance-smoke.sh
+check-goplint-dogfood: build-goplint
+	@set -eu; \
+	audit_dir="$$(mktemp -d "$${TMPDIR:-/tmp}/goplint-audit-XXXXXX")"; \
+	trap 'rm -rf "$$audit_dir"' EXIT INT TERM; \
+	audit_file="$$audit_dir/audit.json"; \
+	$(GOCMD) run ./cmd/repository-audit -mode produce -output "$$audit_file" >/dev/null && \
+	$(GOCMD) run ./cmd/repository-audit -mode baseline -output "$$audit_file" && \
+	$(GOCMD) run ./cmd/repository-audit -mode exceptions -output "$$audit_file" && \
+	$(GOCMD) run ./cmd/repository-audit -mode review-dates
 
 check-goplint-benchmarks:
 	./scripts/check-cfg-bench-thresholds.sh
 
 # Check for self-scan regressions against the committed baseline.
 # Reports only NEW findings not present in baseline.toml. Exit code 0 = clean.
-.PHONY: check-baseline
 check-baseline: build-goplint
 	@echo "Checking goplint baseline..."
 	$(GOCMD) run ./cmd/repository-audit -mode baseline
-	$(GOCMD) run ./cmd/subgate-report -observation repository-scans=canonical-production-scan
 
 # Audit goplint exception governance.
-.PHONY: check-goplint-exceptions
 check-goplint-exceptions: build-goplint
 	@echo "Auditing goplint stale exceptions..."
 	$(GOCMD) run ./cmd/repository-audit -mode exceptions
 	@echo "Auditing goplint exception review dates..."
 	$(GOCMD) run ./cmd/repository-audit -mode review-dates
-	$(GOCMD) run ./cmd/subgate-report -observation repository-scans=exception-governance
 
 # Update the self-scan baseline from the current module state.
-.PHONY: update-baseline
 update-baseline: build-goplint
 	@echo "Updating goplint baseline..."
 	./$(BUILD_DIR)/goplint -test=false -check-all -check-enum-sync -update-baseline=baseline.toml -config=exceptions.toml ./...
@@ -236,7 +131,7 @@ license-check:
 	done; \
 	if [ $$missing -gt 0 ]; then \
 		echo ""; \
-		echo "ERROR: $$missing file(s) missing SPDX-License-Identifier: MPL-2.0 header"; \
+		echo "ERROR: $$missing file(s) missing SPDX license header"; \
 		echo "All Go source files must start with: // SPDX-License-Identifier: MPL-2.0"; \
 		exit 1; \
 	else \
@@ -258,7 +153,7 @@ check-windows-build:
 
 # ---------------------------------------------------------------------------
 # Mutation testing (advisory go-mutesting profile; blocking targeted mutation
-# is a soundness subgate, see check-goplint-targeted-mutation)
+# is a soundness gate, see check-goplint-targeted-mutation)
 # ---------------------------------------------------------------------------
 
 MUTATION_MODULE ?= goplint

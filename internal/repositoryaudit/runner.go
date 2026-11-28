@@ -5,6 +5,7 @@ package repositoryaudit
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,8 +18,6 @@ import (
 
 	"github.com/invowk/goplint/goplint"
 	"github.com/invowk/goplint/internal/gitenv"
-	"github.com/invowk/goplint/internal/soundnessevidence"
-	"github.com/invowk/goplint/internal/soundnessgate"
 )
 
 const analyzerWaitDelay = 10 * time.Second
@@ -55,8 +54,81 @@ type (
 // read-only full-scan, baseline, and stale-exception inputs in one artifact.
 func Run(ctx context.Context, options RunOptions) (Result, error) {
 	return run(ctx, options, runnerDependencies{
-		execute: executeAnalyzer, now: time.Now, workspaceDigest: soundnessgate.WorkspaceDigest,
+		execute: executeAnalyzer, now: time.Now, workspaceDigest: WorkspaceDigest,
 	})
+}
+
+type workspaceEntry struct {
+	Path   string `json:"path"`
+	Kind   string `json:"kind"`
+	Mode   uint32 `json:"mode,omitempty"`
+	Digest string `json:"digest,omitempty"`
+}
+
+// WorkspaceDigest hashes the tracked and unignored untracked workspace contents.
+func WorkspaceDigest(ctx context.Context, root string) (string, error) {
+	command := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	command.WaitDelay = analyzerWaitDelay
+	command.Env = gitenv.WithoutRepositoryLocal(os.Environ())
+	output, err := command.Output()
+	if err != nil {
+		return "", fmt.Errorf("enumerate tracked and untracked workspace files: %w", err)
+	}
+	rawPaths := bytes.Split(output, []byte{0})
+	paths := make([]string, 0, len(rawPaths))
+	for _, rawPath := range rawPaths {
+		if len(rawPath) != 0 {
+			paths = append(paths, string(rawPath))
+		}
+	}
+	slices.Sort(paths)
+	entries := make([]workspaceEntry, 0, len(paths))
+	for _, path := range paths {
+		entry, err := workspaceEntryForPath(root, path)
+		if err != nil {
+			return "", err
+		}
+		entries = append(entries, entry)
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		return "", fmt.Errorf("encode workspace identity: %w", err)
+	}
+	return digestBytes(data), nil
+}
+
+func workspaceEntryForPath(root, path string) (workspaceEntry, error) {
+	absolutePath := filepath.Join(root, filepath.FromSlash(path))
+	info, err := os.Lstat(absolutePath)
+	if errors.Is(err, os.ErrNotExist) {
+		return workspaceEntry{Path: path, Kind: "deleted"}, nil
+	}
+	if err != nil {
+		return workspaceEntry{}, fmt.Errorf("inspect workspace path %s: %w", path, err)
+	}
+	entry := workspaceEntry{
+		Path: path,
+		Mode: uint32(info.Mode().Perm()),
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(absolutePath)
+		if err != nil {
+			return workspaceEntry{}, fmt.Errorf("read workspace symlink %s: %w", path, err)
+		}
+		entry.Kind = "symlink"
+		entry.Digest = digestBytes([]byte(target))
+		return entry, nil
+	}
+	if !info.Mode().IsRegular() {
+		return workspaceEntry{}, fmt.Errorf("workspace path %s is not a regular file or symbolic link", path)
+	}
+	data, err := os.ReadFile(absolutePath)
+	if err != nil {
+		return workspaceEntry{}, fmt.Errorf("read workspace path %s: %w", path, err)
+	}
+	entry.Kind = "regular"
+	entry.Digest = digestBytes(data)
+	return entry, nil
 }
 
 // CurrentInputBinding computes the exact non-package inputs a read-only
@@ -331,5 +403,5 @@ func fileDigest(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read repository audit input %s: %w", path, err)
 	}
-	return soundnessevidence.DigestBytes(data), nil
+	return digestBytes(data), nil
 }
