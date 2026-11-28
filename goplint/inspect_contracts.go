@@ -34,6 +34,9 @@ func matchesInterfaceContractSignature(name string, sig *types.Signature) bool {
 	switch name {
 	case "String", "Error", "GoString":
 		return signatureMatches(sig, nil, []typeMatcher{isStringType})
+	case "Set":
+		// flag.Value interface contract: Set(string) error.
+		return signatureMatches(sig, []typeMatcher{isStringType}, []typeMatcher{isErrorType})
 	case "Write", "Read":
 		return signatureMatches(sig, []typeMatcher{isByteSliceType}, []typeMatcher{isIntType, isErrorType})
 	case "ReadAt", "WriteAt":

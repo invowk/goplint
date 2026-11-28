@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"math"
 	"strconv"
 	"strings"
 
@@ -27,7 +28,7 @@ func inspectStructFields(pass *analysis.Pass, node *ast.GenDecl, cfg *ExceptionC
 		if !ok {
 			continue
 		}
-		if hasIgnoreDirective(node.Doc, ts.Doc) {
+		if hasIgnoreDirective(node.Doc, ts.Doc) || hasIgnoreDirective(nil, ts.Comment) {
 			continue
 		}
 
@@ -39,60 +40,95 @@ func inspectStructFields(pass *analysis.Pass, node *ast.GenDecl, cfg *ExceptionC
 		}
 
 		structName := pkgName + "." + ts.Name.Name
+		inspectStructTypeFields(pass, structName, st, cfg, bl)
+	}
+}
 
-		for _, field := range st.Fields.List {
-			if hasIgnoreDirective(field.Doc, field.Comment) || hasRenderDirective(field.Doc, field.Comment) {
-				continue
-			}
+func inspectStructTypeFields(pass *analysis.Pass, structName string, st *ast.StructType, cfg *ExceptionConfig, bl *BaselineConfig) {
+	if st == nil || st.Fields == nil {
+		return
+	}
 
-			fieldType := pass.TypesInfo.TypeOf(field.Type)
-			if fieldType == nil {
-				continue
-			}
-
-			if !isPrimitive(fieldType) {
-				continue
-			}
-
-			// For map types, produce a targeted message identifying which
-			// part(s) of the map are primitive instead of showing the full
-			// composite type.
-			typeName, ok := primitiveFindingTypeName(fieldType, cfg)
-			if !ok {
-				continue
-			}
-
-			for _, name := range field.Names {
-				qualName := fmt.Sprintf("%s.%s", structName, name.Name)
-				if cfg.isExcepted(qualName) {
-					continue
-				}
-
-				msg := fmt.Sprintf("struct field %s uses primitive type %s", qualName, typeName)
-				findingID := PackageScopedFindingID(pass, CategoryPrimitive, "struct-field", qualName, typeName)
-				if bl.ContainsFinding(CategoryPrimitive, findingID, msg) {
-					continue
-				}
-
-				reportDiagnostic(pass, name.Pos(), CategoryPrimitive, findingID, msg)
-			}
-
-			// Anonymous/embedded fields (no names)
-			if len(field.Names) == 0 {
-				qualName := structName + ".(embedded)"
-				if cfg.isExcepted(qualName) {
-					continue
-				}
-
-				msg := fmt.Sprintf("struct field %s uses primitive type %s", qualName, typeName)
-				findingID := PackageScopedFindingID(pass, CategoryPrimitive, "struct-field", qualName, typeName)
-				if bl.ContainsFinding(CategoryPrimitive, findingID, msg) {
-					continue
-				}
-
-				reportDiagnostic(pass, field.Pos(), CategoryPrimitive, findingID, msg)
-			}
+	for _, field := range st.Fields.List {
+		if hasIgnoreDirective(field.Doc, field.Comment) || hasRenderDirective(field.Doc, field.Comment) {
+			continue
 		}
+
+		inspectInlineStructFieldTypes(pass, structName, field, cfg, bl)
+
+		fieldType := pass.TypesInfo.TypeOf(field.Type)
+		if fieldType == nil {
+			continue
+		}
+
+		if !isPrimitive(fieldType) {
+			continue
+		}
+
+		// For map types, produce a targeted message identifying which
+		// part(s) of the map are primitive instead of showing the full
+		// composite type.
+		typeName, ok := primitiveFindingTypeName(fieldType, cfg)
+		if !ok {
+			continue
+		}
+
+		for _, name := range field.Names {
+			qualName := fmt.Sprintf("%s.%s", structName, name.Name)
+			if cfg.isExcepted(qualName) {
+				continue
+			}
+
+			msg := fmt.Sprintf("struct field %s uses primitive type %s", qualName, typeName)
+			findingID := PackageScopedFindingID(pass, CategoryPrimitive, "struct-field", qualName, typeName)
+			if bl.ContainsFinding(CategoryPrimitive, findingID, msg) {
+				continue
+			}
+
+			reportDiagnostic(pass, name.Pos(), CategoryPrimitive, findingID, msg)
+		}
+
+		// Anonymous/embedded fields (no names)
+		if len(field.Names) == 0 {
+			qualName := structName + ".(embedded)"
+			if cfg.isExcepted(qualName) {
+				continue
+			}
+
+			msg := fmt.Sprintf("struct field %s uses primitive type %s", qualName, typeName)
+			findingID := PackageScopedFindingID(pass, CategoryPrimitive, "struct-field", qualName, typeName)
+			if bl.ContainsFinding(CategoryPrimitive, findingID, msg) {
+				continue
+			}
+
+			reportDiagnostic(pass, field.Pos(), CategoryPrimitive, findingID, msg)
+		}
+	}
+}
+
+func inspectInlineStructFieldTypes(pass *analysis.Pass, structName string, field *ast.Field, cfg *ExceptionConfig, bl *BaselineConfig) {
+	if len(field.Names) == 0 {
+		inspectInlineStructExpr(pass, structName+".(embedded)", field.Type, cfg, bl)
+		return
+	}
+	for _, name := range field.Names {
+		inspectInlineStructExpr(pass, structName+"."+name.Name, field.Type, cfg, bl)
+	}
+}
+
+func inspectInlineStructExpr(pass *analysis.Pass, structName string, expr ast.Expr, cfg *ExceptionConfig, bl *BaselineConfig) {
+	switch node := expr.(type) {
+	case *ast.StructType:
+		inspectStructTypeFields(pass, structName, node, cfg, bl)
+	case *ast.StarExpr:
+		inspectInlineStructExpr(pass, structName, node.X, cfg, bl)
+	case *ast.ArrayType:
+		inspectInlineStructExpr(pass, structName, node.Elt, cfg, bl)
+	case *ast.MapType:
+		inspectInlineStructExpr(pass, structName, node.Key, cfg, bl)
+		inspectInlineStructExpr(pass, structName, node.Value, cfg, bl)
+	case *ast.ParenExpr:
+		inspectInlineStructExpr(pass, structName, node.X, cfg, bl)
 	}
 }
 
@@ -252,13 +288,11 @@ func inspectReturnTypes(pass *analysis.Pass, results *ast.FieldList, funcName st
 // Test/benchmark/fuzz/example functions are skipped at file traversal level
 // (_test.go files), so function-name prefix checks are intentionally avoided.
 func shouldSkipFunc(fn *ast.FuncDecl) bool {
-	name := fn.Name.Name
-	switch {
-	case name == "init" || name == "main":
-		return true
-	default:
+	if fn == nil || fn.Recv != nil {
 		return false
 	}
+	name := fn.Name.Name
+	return name == "init" || name == "main"
 }
 
 func primitiveFindingTypeName(fieldType types.Type, cfg *ExceptionConfig) (string, bool) {
@@ -412,7 +446,7 @@ func findEnclosingStmtStartLine(pass *analysis.Pass, pos token.Pos) int {
 	}
 
 	bestLine := target.Line
-	bestSpan := target.Offset + 1
+	bestSpan := math.MaxInt
 
 	for _, file := range pass.Files {
 		filePos := pass.Fset.Position(file.Pos())

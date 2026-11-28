@@ -136,6 +136,8 @@ func findingStreamRecordFromDiagnostic(fset *token.FileSet, diagnostic analysis.
 	return record, true
 }
 
+var findingSinkMu sync.Mutex
+
 func writeFindingStreamRecord(path string, record FindingStreamRecord, stderr io.Writer, warnings *sync.Map) {
 	line, err := json.Marshal(record)
 	if err != nil {
@@ -144,6 +146,8 @@ func writeFindingStreamRecord(path string, record FindingStreamRecord, stderr io
 	}
 
 	line = append(line, '\n')
+	findingSinkMu.Lock()
+	defer findingSinkMu.Unlock()
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		warnFindingSinkError(stderr, warnings, path, fmt.Errorf("opening finding stream: %w", err))

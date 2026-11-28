@@ -78,6 +78,7 @@ func proveRealAnalyzerInconclusiveIgnoresBaseline(t *testing.T, moduleRoot strin
 	defer cancelBuild()
 	build := exec.CommandContext(buildContext, "go", "build", "-buildvcs=false", "-trimpath", "-o", binaryPath, ".")
 	build.Dir = moduleRoot
+	build.WaitDelay = 5 * time.Second
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build real analyzer: %v\n%s", err, output)
 	}
@@ -122,6 +123,7 @@ func runInconclusiveAnalyzer(
 	defer cancelCommand()
 	command := exec.CommandContext(commandContext, binaryPath, args...)
 	command.Dir = moduleRoot
+	command.WaitDelay = 5 * time.Second
 	output, err := command.CombinedOutput()
 	if errors.Is(commandContext.Err(), context.DeadlineExceeded) {
 		t.Fatalf("real analyzer exceeded 45s fixture budget: %v\n%s", commandContext.Err(), output)
@@ -211,6 +213,7 @@ func makeDryRun(t *testing.T, repositoryRoot, target string) string {
 
 	command := exec.CommandContext(t.Context(), "make", "-n", target)
 	command.Dir = repositoryRoot
+	command.WaitDelay = 5 * time.Second
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("make -n %s: %v\n%s", target, err, output)

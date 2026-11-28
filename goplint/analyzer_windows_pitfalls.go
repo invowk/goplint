@@ -38,12 +38,18 @@ func inspectCommandWaitDelay(
 	tracked := make(map[*types.Var]token.Pos)
 	hasWaitDelay := make(map[*types.Var]bool)
 	reported := make(map[*types.Var]bool)
+	parentMap := buildParentMap(fn.Body)
+	unconditionalWaitDelay := collectUnconditionalWaitDelayVars(pass, fn.Body, parentMap)
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.AssignStmt:
 			for idx, lhs := range node.Lhs {
-				if recordWaitDelayAssignment(pass, lhs, tracked, hasWaitDelay) {
+				var rhs ast.Expr
+				if idx < len(node.Rhs) {
+					rhs = node.Rhs[idx]
+				}
+				if recordWaitDelayAssignment(pass, lhs, rhs, node, fn.Body, parentMap, tracked, hasWaitDelay) {
 					continue
 				}
 				if idx >= len(node.Rhs) {
@@ -63,7 +69,29 @@ func inspectCommandWaitDelay(
 				delete(hasWaitDelay, v)
 				delete(reported, v)
 			}
+		case *ast.ValueSpec:
+			for idx, lhs := range node.Names {
+				if idx >= len(node.Values) {
+					continue
+				}
+				v := varFromIdentExpr(pass, lhs)
+				if v == nil {
+					continue
+				}
+				if isExecCommandContextExpr(pass, node.Values[idx]) {
+					tracked[v] = node.Values[idx].Pos()
+					hasWaitDelay[v] = false
+					reported[v] = false
+					continue
+				}
+				delete(tracked, v)
+				delete(hasWaitDelay, v)
+				delete(reported, v)
+			}
 		case *ast.CallExpr:
+			if hasIgnoreAtPos(pass, node.Pos()) {
+				return true
+			}
 			if commandContextImmediateExecution(pass, node) {
 				reportCommandWaitDelay(pass, node, funcQualName, bl)
 				return true
@@ -71,7 +99,7 @@ func inspectCommandWaitDelay(
 			v, method := commandMethodCall(pass, node)
 			if v == nil || !commandExecutionMethods[method] {
 				for _, runnerVar := range commandVarsPassedToRunner(pass, node) {
-					if _, ok := tracked[runnerVar]; ok && !hasWaitDelay[runnerVar] && !reported[runnerVar] {
+					if _, ok := tracked[runnerVar]; ok && !hasWaitDelay[runnerVar] && !unconditionalWaitDelay[runnerVar] && !reported[runnerVar] {
 						reportCommandWaitDelay(pass, node, funcQualName, bl)
 						reported[runnerVar] = true
 					}
@@ -83,6 +111,9 @@ func inspectCommandWaitDelay(
 				reported[v] = true
 			}
 		case *ast.ReturnStmt:
+			if hasIgnoreAtPos(pass, node.Pos()) {
+				return true
+			}
 			for _, result := range node.Results {
 				for _, v := range commandVarsReturnedInPreparedCommand(pass, result) {
 					if _, ok := tracked[v]; ok && !hasWaitDelay[v] && !reported[v] {
@@ -102,18 +133,18 @@ func inspectCueFedPathNativeClean(
 	cfg *ExceptionConfig,
 	bl *BaselineConfig,
 ) {
-	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) {
+	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) || hasIgnoreDirective(fn.Doc, nil) {
 		return
 	}
 	funcQualName := qualFuncName(pass, fn)
 	if isPlatformCategoryExcepted(cfg, funcQualName+".cue-fed-path-native-clean", CategoryCueFedPathNativeClean) {
 		return
 	}
-	if !isExportedPathValidatorName(fn.Name.Name) {
-		return
-	}
 
 	pathVars := repoPathParameterVars(pass, fn)
+	if len(pathVars) == 0 && !isExportedPathValidatorName(fn.Name.Name) {
+		return
+	}
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -132,8 +163,23 @@ func inspectCueFedPathNativeClean(
 				}
 				delete(pathVars, v)
 			}
+		case *ast.ValueSpec:
+			for idx, lhs := range node.Names {
+				if idx >= len(node.Values) {
+					continue
+				}
+				v := varFromIdentExpr(pass, lhs)
+				if v == nil {
+					continue
+				}
+				if exprHasRepoPathProvenance(pass, node.Values[idx], pathVars) {
+					pathVars[v] = true
+					continue
+				}
+				delete(pathVars, v)
+			}
 		case *ast.CallExpr:
-			if !isNativeFilepathClassifierCall(pass, node) {
+			if !isNativeFilepathClassifierCall(pass, node) || hasIgnoreAtPos(pass, node.Pos()) {
 				return true
 			}
 			for _, arg := range node.Args {
@@ -153,7 +199,7 @@ func inspectPathBoundaryPrefix(
 	cfg *ExceptionConfig,
 	bl *BaselineConfig,
 ) {
-	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) {
+	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) || hasIgnoreDirective(fn.Doc, nil) {
 		return
 	}
 	funcQualName := qualFuncName(pass, fn)
@@ -163,6 +209,7 @@ func inspectPathBoundaryPrefix(
 
 	relVars := make(map[*types.Var]bool)
 	cleanVars := make(map[*types.Var]bool)
+	parentMap := buildParentMap(fn.Body)
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
@@ -171,39 +218,26 @@ func inspectPathBoundaryPrefix(
 				if idx >= len(node.Rhs) {
 					continue
 				}
-				v := varFromIdentExpr(pass, lhs)
-				if v == nil {
+				recordBoundaryVarAssignment(pass, lhs, node.Rhs[idx], relVars, cleanVars)
+			}
+		case *ast.ValueSpec:
+			for idx, lhs := range node.Names {
+				if idx >= len(node.Values) {
 					continue
 				}
-				if call, ok := stripParens(node.Rhs[idx]).(*ast.CallExpr); ok {
-					switch {
-					case isCallToPathFilepathFunc(pass, call, "Rel"):
-						relVars[v] = true
-					case isCallToPathFilepathFunc(pass, call, "Clean") || isCallToPathFilepathFunc(pass, call, "Abs") || isCallToPathFilepathFunc(pass, call, "EvalSymlinks"):
-						cleanVars[v] = true
-					default:
-						delete(relVars, v)
-						delete(cleanVars, v)
-					}
-					continue
-				}
-				delete(relVars, v)
-				delete(cleanVars, v)
+				recordBoundaryVarAssignment(pass, lhs, node.Values[idx], relVars, cleanVars)
 			}
 		case *ast.CallExpr:
-			if !isStringsHasPrefixCall(pass, node) || len(node.Args) != 2 {
+			if !isStringsHasPrefixCall(pass, node) || len(node.Args) != 2 || hasIgnoreAtPos(pass, node.Pos()) {
 				return true
 			}
-			firstVar := varFromIdentExpr(pass, node.Args[0])
-			if firstVar == nil {
-				return true
-			}
-			if relVars[firstVar] && isStringConstant(pass, node.Args[1], "..") {
+			firstKind := exprBoundaryVarKind(pass, node.Args[0], relVars, cleanVars)
+			if firstKind == "rel" && isStringConstant(pass, node.Args[1], "..") {
 				reportPathBoundaryPrefix(pass, node, funcQualName, "filepath.Rel result is checked with strings.HasPrefix(rel, \"..\"); require rel == \"..\" or \"..\"+separator boundary", bl)
 				return true
 			}
-			if cleanVars[firstVar] {
-				if secondVar := varFromIdentExpr(pass, node.Args[1]); secondVar != nil && cleanVars[secondVar] {
+			if firstKind == "clean" && exprBoundaryVarKind(pass, node.Args[1], relVars, cleanVars) == "clean" {
+				if !hasManualPathBoundaryGuard(pass, node, parentMap) {
 					reportPathBoundaryPrefix(pass, node, funcQualName, "cleaned path containment uses strings.HasPrefix(candidate, base) without exact match or separator boundary", bl)
 				}
 			}
@@ -218,7 +252,7 @@ func inspectVolumeMountHostToSlash(
 	cfg *ExceptionConfig,
 	bl *BaselineConfig,
 ) {
-	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) {
+	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) || hasIgnoreDirective(fn.Doc, nil) {
 		return
 	}
 	funcQualName := qualFuncName(pass, fn)
@@ -226,38 +260,40 @@ func inspectVolumeMountHostToSlash(
 		return
 	}
 
-	parentMap := make(map[ast.Node]ast.Node)
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if n == nil {
-			return false
-		}
-		for _, child := range directChildren(n) {
-			parentMap[child] = n
-		}
-		return true
-	})
+	parentMap := buildParentMap(fn.Body)
+	volumeCtx := isVolumeMountFormatterFunc(fn)
 
 	ast.Inspect(fn.Body, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.CallExpr:
+			if hasIgnoreAtPos(pass, node.Pos()) {
+				return true
+			}
 			if isVolumeMountSpecConversion(pass, node) && len(node.Args) == 1 {
-				if volumeSpecExprNeedsToSlash(pass, node.Args[0]) {
+				if volumeSpecExprNeedsToSlash(pass, node.Args[0], true) {
 					reportVolumeMountHostToSlash(pass, node, funcQualName, bl)
 					return false
 				}
 				return true
 			}
-			if isVolumeMountFormatterFunc(fn) && len(node.Args) == 1 && isWriteStringHostPathCall(pass, node) {
+			if isFmtSprintfVolumeMount(pass, node, volumeCtx) {
+				reportVolumeMountHostToSlash(pass, node, funcQualName, bl)
+				return true
+			}
+			if volumeCtx && len(node.Args) == 1 && isWriteStringHostPathCall(pass, node) {
 				reportVolumeMountHostToSlash(pass, node, funcQualName, bl)
 				return true
 			}
 		case *ast.BinaryExpr:
+			if hasIgnoreAtPos(pass, node.Pos()) {
+				return true
+			}
 			if parent, ok := parentMap[node]; ok {
 				if parentBin, ok := parent.(*ast.BinaryExpr); ok && parentBin.Op == token.ADD {
 					return true
 				}
 			}
-			if volumeSpecExprNeedsToSlash(pass, node) {
+			if volumeSpecExprNeedsToSlash(pass, node, volumeCtx) {
 				reportVolumeMountHostToSlash(pass, node, funcQualName, bl)
 				return true
 			}
@@ -272,38 +308,51 @@ func inspectCobraCommandContext(
 	cfg *ExceptionConfig,
 	bl *BaselineConfig,
 ) {
-	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) {
+	if fn == nil || fn.Body == nil || shouldSkipFunc(fn) || hasIgnoreDirective(fn.Doc, nil) {
 		return
 	}
 	funcQualName := qualFuncName(pass, fn)
 	if isPlatformCategoryExcepted(cfg, funcQualName+".cobra-command-context", CategoryCobraCommandContext) {
 		return
 	}
-	cobraVars := cobraCommandParameterVars(pass, fn)
+	inspectCobraScope(pass, fn.Type.Params, fn.Body, funcQualName, bl)
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok || lit.Type == nil || lit.Body == nil {
+			return true
+		}
+		inspectCobraScope(pass, lit.Type.Params, lit.Body, funcQualName, bl)
+		return true
+	})
+}
+
+func inspectCobraScope(
+	pass *analysis.Pass,
+	params *ast.FieldList,
+	body *ast.BlockStmt,
+	funcQualName string,
+	bl *BaselineConfig,
+) {
+	cobraVars := cobraCommandParamListVars(pass, params)
 	if len(cobraVars) == 0 {
 		return
 	}
-
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
+	parentMap := buildParentMap(body)
+	cmdCtxVars := collectCobraCommandContextVars(pass, body, cobraVars)
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
-		if !ok || !isContextBackgroundCall(pass, call) {
+		if !ok || !isContextBackgroundCall(pass, call) || hasIgnoreAtPos(pass, call.Pos()) {
+			return true
+		}
+		if isDefensiveNilContextFallback(pass, call, cmdCtxVars, cobraVars, parentMap) {
 			return true
 		}
 		reportCobraCommandContext(pass, call, funcQualName, bl)
 		return true
 	})
-}
-
-func directChildren(n ast.Node) []ast.Node {
-	var children []ast.Node
-	ast.Inspect(n, func(child ast.Node) bool {
-		if child == nil || child == n {
-			return true
-		}
-		children = append(children, child)
-		return false
-	})
-	return children
 }
 
 func reportCommandWaitDelay(pass *analysis.Pass, node ast.Node, funcQualName string, bl *BaselineConfig) {
@@ -342,7 +391,10 @@ func isPlatformCategoryExcepted(cfg *ExceptionConfig, key, category string) bool
 
 func recordWaitDelayAssignment(
 	pass *analysis.Pass,
-	lhs ast.Expr,
+	lhs, rhs ast.Expr,
+	assign ast.Node,
+	body *ast.BlockStmt,
+	parentMap map[ast.Node]ast.Node,
 	tracked map[*types.Var]token.Pos,
 	hasWaitDelay map[*types.Var]bool,
 ) bool {
@@ -354,10 +406,59 @@ func recordWaitDelayAssignment(
 	if v == nil {
 		return false
 	}
+	if rhs != nil && isZeroValueExpr(rhs) {
+		if _, ok := tracked[v]; ok {
+			hasWaitDelay[v] = false
+		}
+		return true
+	}
+	if isWaitDelayConditionallyAssigned(assign, body, parentMap) {
+		return true
+	}
 	if _, ok := tracked[v]; ok {
 		hasWaitDelay[v] = true
 	}
 	return true
+}
+
+func collectUnconditionalWaitDelayVars(pass *analysis.Pass, body *ast.BlockStmt, parentMap map[ast.Node]ast.Node) map[*types.Var]bool {
+	out := make(map[*types.Var]bool)
+	ast.Inspect(body, func(n ast.Node) bool {
+		assign, ok := n.(*ast.AssignStmt)
+		if !ok || isWaitDelayConditionallyAssigned(assign, body, parentMap) {
+			return true
+		}
+		for idx, lhs := range assign.Lhs {
+			sel, ok := stripParens(lhs).(*ast.SelectorExpr)
+			if !ok || sel.Sel == nil || sel.Sel.Name != "WaitDelay" {
+				continue
+			}
+			v := varFromIdentExpr(pass, sel.X)
+			if v == nil {
+				continue
+			}
+			if idx < len(assign.Rhs) && isZeroValueExpr(assign.Rhs[idx]) {
+				delete(out, v)
+				continue
+			}
+			out[v] = true
+		}
+		return true
+	})
+	return out
+}
+
+func isWaitDelayConditionallyAssigned(assign ast.Node, body *ast.BlockStmt, parentMap map[ast.Node]ast.Node) bool {
+	child := assign
+	for child != nil && child != body {
+		parent := parentMap[child]
+		switch parent.(type) {
+		case *ast.IfStmt, *ast.CaseClause, *ast.CommClause, *ast.FuncLit:
+			return true
+		}
+		child = parent
+	}
+	return false
 }
 
 func isExecCommandContextExpr(pass *analysis.Pass, expr ast.Expr) bool {
@@ -473,21 +574,27 @@ func isExecCmdPointerType(t types.Type) bool {
 
 func repoPathParameterVars(pass *analysis.Pass, fn *ast.FuncDecl) map[*types.Var]bool {
 	out := make(map[*types.Var]bool)
-	if fn.Type == nil || fn.Type.Params == nil {
-		return out
-	}
 	pathValidator := isExportedPathValidatorName(fn.Name.Name)
-	for _, field := range fn.Type.Params.List {
-		for _, name := range field.Names {
-			obj := pass.TypesInfo.ObjectOf(name)
-			v, ok := obj.(*types.Var)
-			if !ok {
-				continue
-			}
-			if isStrictRepoRelativePathType(pass, v.Type()) || (pathValidator && isRepoPathParamName(name.Name)) {
-				out[v] = true
+	addFieldList := func(fields *ast.FieldList) {
+		if fields == nil {
+			return
+		}
+		for _, field := range fields.List {
+			for _, name := range field.Names {
+				obj := pass.TypesInfo.ObjectOf(name)
+				v, ok := obj.(*types.Var)
+				if !ok {
+					continue
+				}
+				if isStrictRepoRelativePathType(pass, v.Type()) || (pathValidator && isRepoPathParamName(name.Name)) {
+					out[v] = true
+				}
 			}
 		}
+	}
+	addFieldList(fn.Recv)
+	if fn.Type != nil {
+		addFieldList(fn.Type.Params)
 	}
 	return out
 }
@@ -498,7 +605,7 @@ func isExportedPathValidatorName(name string) bool {
 
 func isRepoPathParamName(name string) bool {
 	lower := strings.ToLower(name)
-	if strings.Contains(lower, "base") || strings.Contains(lower, "root") || strings.Contains(lower, "dir") {
+	if strings.Contains(lower, "base") || strings.Contains(lower, "root") || strings.Contains(lower, "dir") || strings.Contains(lower, "host") {
 		return false
 	}
 	return strings.Contains(lower, "path") || strings.Contains(lower, "file") || strings.Contains(lower, "container")
@@ -595,15 +702,18 @@ func isVolumeMountSpecConversion(pass *analysis.Pass, call *ast.CallExpr) bool {
 		strings.HasSuffix(typeNameString(tv.Type), ".ContainerVolumeMountSpec")
 }
 
-func volumeSpecExprNeedsToSlash(pass *analysis.Pass, expr ast.Expr) bool {
-	hostExpr, ok := hostPathOperandBeforeVolumeColon(pass, expr)
+func volumeSpecExprNeedsToSlash(pass *analysis.Pass, expr ast.Expr, knownVolumeCtx bool) bool {
+	hostExpr, ok := hostPathOperandBeforeVolumeColon(pass, expr, knownVolumeCtx)
 	return ok && !isFilepathToSlashCall(pass, hostExpr)
 }
 
-func hostPathOperandBeforeVolumeColon(pass *analysis.Pass, expr ast.Expr) (ast.Expr, bool) {
+func hostPathOperandBeforeVolumeColon(pass *analysis.Pass, expr ast.Expr, knownVolumeCtx bool) (ast.Expr, bool) {
 	parts := flattenStringConcat(expr)
 	for idx, part := range parts {
 		if !exprContainsVolumeColon(pass, part) {
+			continue
+		}
+		if !knownVolumeCtx && !isLikelyContainerMountSuffix(pass, parts, idx) {
 			continue
 		}
 		for prev := idx - 1; prev >= 0; prev-- {
@@ -613,6 +723,69 @@ func hostPathOperandBeforeVolumeColon(pass *analysis.Pass, expr ast.Expr) (ast.E
 		}
 	}
 	return nil, false
+}
+
+func isLikelyContainerMountSuffix(pass *analysis.Pass, parts []ast.Expr, colonIdx int) bool {
+	if isStringConstantContainingSlashAfterColon(pass, parts[colonIdx]) {
+		return true
+	}
+	for next := colonIdx + 1; next < len(parts); next++ {
+		name := strings.ToLower(exprHintName(parts[next]) + typeNameString(pass.TypesInfo.TypeOf(parts[next])))
+		if strings.Contains(name, "container") || strings.Contains(name, "mount") || strings.Contains(name, "target") || strings.Contains(name, "dest") {
+			return true
+		}
+		if isStringConstantContainingPrefix(pass, parts[next], "/") {
+			return true
+		}
+	}
+	return false
+}
+
+func isStringConstantContainingSlashAfterColon(pass *analysis.Pass, expr ast.Expr) bool {
+	tv, ok := pass.TypesInfo.Types[expr]
+	return ok && tv.Value != nil && tv.Value.Kind() == constant.String && strings.Contains(constant.StringVal(tv.Value), ":/")
+}
+
+func isStringConstantContainingPrefix(pass *analysis.Pass, expr ast.Expr, prefix string) bool {
+	tv, ok := pass.TypesInfo.Types[expr]
+	return ok && tv.Value != nil && tv.Value.Kind() == constant.String && strings.HasPrefix(constant.StringVal(tv.Value), prefix)
+}
+
+func exprHintName(expr ast.Expr) string {
+	switch e := stripParens(expr).(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		return e.Sel.Name
+	case *ast.CallExpr:
+		if len(e.Args) == 1 {
+			return exprHintName(e.Args[0])
+		}
+	}
+	return ""
+}
+
+func isFmtSprintfVolumeMount(pass *analysis.Pass, call *ast.CallExpr, knownVolumeCtx bool) bool {
+	if len(call.Args) < 3 || !isPackageFuncMatch(pass, call, "fmt", func(name string) bool { return name == "Sprintf" }) {
+		return false
+	}
+	tv, ok := pass.TypesInfo.Types[call.Args[0]]
+	if !ok || tv.Value == nil || tv.Value.Kind() != constant.String {
+		return false
+	}
+	formatStr := constant.StringVal(tv.Value)
+	if !strings.Contains(formatStr, ":") {
+		return false
+	}
+	hostArg := call.Args[1]
+	if !isLikelyHostPathExpr(pass, hostArg) || isFilepathToSlashCall(pass, hostArg) {
+		return false
+	}
+	if knownVolumeCtx || strings.Contains(formatStr, ":/") {
+		return true
+	}
+	targetHint := strings.ToLower(exprHintName(call.Args[2]) + typeNameString(pass.TypesInfo.TypeOf(call.Args[2])))
+	return strings.Contains(targetHint, "container") || strings.Contains(targetHint, "mount") || strings.Contains(targetHint, "dest")
 }
 
 func flattenStringConcat(expr ast.Expr) []ast.Expr {
@@ -672,102 +845,4 @@ func isWriteStringHostPathCall(pass *analysis.Pass, call *ast.CallExpr) bool {
 		return false
 	}
 	return isLikelyHostPathExpr(pass, call.Args[0]) && !isFilepathToSlashCall(pass, call.Args[0])
-}
-
-func cobraCommandParameterVars(pass *analysis.Pass, fn *ast.FuncDecl) map[*types.Var]bool {
-	out := make(map[*types.Var]bool)
-	if pass == nil || pass.TypesInfo == nil || fn == nil || fn.Type == nil || fn.Type.Params == nil {
-		return out
-	}
-	for _, field := range fn.Type.Params.List {
-		if !isCobraCommandType(field.Type, pass.TypesInfo) {
-			continue
-		}
-		for _, name := range field.Names {
-			if v, ok := pass.TypesInfo.ObjectOf(name).(*types.Var); ok {
-				out[v] = true
-			}
-		}
-	}
-	return out
-}
-
-func isCobraCommandType(expr ast.Expr, info *types.Info) bool {
-	if expr == nil || info == nil {
-		return false
-	}
-	return isNamedCobraCommand(info.TypeOf(expr))
-}
-
-func isNamedCobraCommand(t types.Type) bool {
-	ptr, ok := types.Unalias(t).(*types.Pointer)
-	if ok {
-		t = ptr.Elem()
-	}
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
-		return false
-	}
-	return named.Obj().Name() == "Command" && named.Obj().Pkg().Path() == "github.com/spf13/cobra"
-}
-
-func isContextBackgroundCall(pass *analysis.Pass, call *ast.CallExpr) bool {
-	return isPackageFuncMatch(pass, call, "context", func(name string) bool {
-		return name == "Background"
-	})
-}
-
-func unwrapStringConversion(pass *analysis.Pass, expr ast.Expr) ast.Expr {
-	for {
-		call, ok := stripParens(expr).(*ast.CallExpr)
-		if !ok || len(call.Args) != 1 {
-			return expr
-		}
-		tv, ok := pass.TypesInfo.Types[call.Fun]
-		if !ok || !tv.IsType() {
-			return expr
-		}
-		if basic, ok := types.Unalias(tv.Type).(*types.Basic); !ok || basic.Kind() != types.String {
-			return expr
-		}
-		expr = call.Args[0]
-	}
-}
-
-func varFromIdentExpr(pass *analysis.Pass, expr ast.Expr) *types.Var {
-	ident, ok := stripParens(expr).(*ast.Ident)
-	if !ok {
-		return nil
-	}
-	obj := pass.TypesInfo.ObjectOf(ident)
-	v, ok := obj.(*types.Var)
-	if !ok {
-		return nil
-	}
-	return v
-}
-
-func typeNameString(t types.Type) string {
-	if t == nil {
-		return ""
-	}
-	return types.TypeString(types.Unalias(t), func(pkg *types.Package) string {
-		if pkg == nil {
-			return ""
-		}
-		return pkg.Name()
-	})
-}
-
-func typeNameStringFromExpr(expr ast.Expr) string {
-	switch e := stripParens(expr).(type) {
-	case *ast.Ident:
-		return e.Name
-	case *ast.StarExpr:
-		return typeNameStringFromExpr(e.X)
-	case *ast.SelectorExpr:
-		return e.Sel.Name
-	default:
-		return ""
-	}
 }

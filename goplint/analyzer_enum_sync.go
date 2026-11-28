@@ -16,7 +16,10 @@ import (
 	"strings"
 
 	"cuelang.org/go/cue"
+	cueast "cuelang.org/go/cue/ast"
 	"cuelang.org/go/cue/cuecontext"
+	cueformat "cuelang.org/go/cue/format"
+	cueparser "cuelang.org/go/cue/parser"
 	"golang.org/x/tools/go/analysis"
 )
 
@@ -39,7 +42,7 @@ type enumCueAnnotation struct {
 // files matching *_schema.cue. If no schema file is found, diagnostics are
 // emitted on annotated types so developers know the check could not run.
 func inspectEnumSync(pass *analysis.Pass, cfg *ExceptionConfig, bl *BaselineConfig) {
-	annotations := collectEnumCueAnnotations(pass)
+	annotations := collectEnumCueAnnotations(pass, cfg)
 	if len(annotations) == 0 {
 		return
 	}
@@ -145,11 +148,12 @@ func inspectEnumSync(pass *analysis.Pass, cfg *ExceptionConfig, bl *BaselineConf
 // collectEnumCueAnnotations scans all non-test files for type declarations
 // annotated with //goplint:enum-cue=<cuePath>. For each annotated type,
 // it also searches the package for the corresponding Validate() method body.
-func collectEnumCueAnnotations(pass *analysis.Pass) []enumCueAnnotation {
+func collectEnumCueAnnotations(pass *analysis.Pass, cfg *ExceptionConfig) []enumCueAnnotation {
 	var result []enumCueAnnotation
 
 	for _, file := range pass.Files {
-		if isTestFile(pass, file.Pos()) {
+		filePath := pass.Fset.Position(file.Pos()).Filename
+		if isTestFile(pass, file.Pos()) || cfg.isExcludedPath(filePath) {
 			continue
 		}
 		for _, decl := range file.Decls {
@@ -159,11 +163,11 @@ func collectEnumCueAnnotations(pass *analysis.Pass) []enumCueAnnotation {
 			}
 			for _, spec := range gd.Specs {
 				ts, ok := spec.(*ast.TypeSpec)
-				if !ok {
+				if !ok || ts.Assign.IsValid() {
 					continue
 				}
 				cuePath, found := directiveValue(
-					[]*ast.CommentGroup{gd.Doc, ts.Doc}, "enum-cue")
+					[]*ast.CommentGroup{gd.Doc, ts.Doc, ts.Comment}, "enum-cue")
 				if !found || cuePath == "" {
 					continue
 				}
@@ -199,17 +203,17 @@ func extractSwitchCaseLiterals(pass *analysis.Pass, body *ast.BlockStmt, receive
 		}
 		for _, stmt := range sw.Body.List {
 			cc, ok := stmt.(*ast.CaseClause)
-			if !ok || cc.List == nil {
+			if !ok || cc.List == nil || caseBodyAlwaysReturnsError(pass, cc.Body) {
 				continue
 			}
 			for _, expr := range cc.List {
-				lit := extractLiteralString(expr)
-				if lit == "" {
+				lit, found := extractLiteralString(expr)
+				if !found {
 					// Try resolving named constant identifiers
 					// (e.g., case RuntimeNative: where RuntimeNative = "native").
-					lit = resolveConstantValue(pass, expr)
+					lit, found = resolveConstantValueOK(pass, expr)
 				}
-				if lit != "" && !seen[lit] {
+				if found && !seen[lit] {
 					seen[lit] = true
 					literals = append(literals, lit)
 				}
@@ -218,6 +222,47 @@ func extractSwitchCaseLiterals(pass *analysis.Pass, body *ast.BlockStmt, receive
 		return true
 	})
 	return literals
+}
+
+func caseBodyAlwaysReturnsError(pass *analysis.Pass, stmts []ast.Stmt) bool {
+	if len(stmts) == 0 {
+		return false
+	}
+	lastStmt, isReturn := stmts[len(stmts)-1].(*ast.ReturnStmt)
+	if !isReturn || len(lastStmt.Results) == 0 {
+		return false
+	}
+	lastResult := lastStmt.Results[len(lastStmt.Results)-1]
+	if !isDefinitiveErrorConstructorExpr(pass, lastResult) {
+		return false
+	}
+	hasNilReturn := false
+	for _, stmt := range stmts {
+		ast.Inspect(stmt, func(n ast.Node) bool {
+			ret, ok := n.(*ast.ReturnStmt)
+			if !ok || len(ret.Results) == 0 {
+				return true
+			}
+			if isNilIdent(ret.Results[len(ret.Results)-1]) {
+				hasNilReturn = true
+				return false
+			}
+			return true
+		})
+		if hasNilReturn {
+			return false
+		}
+	}
+	return true
+}
+
+func isDefinitiveErrorConstructorExpr(pass *analysis.Pass, expr ast.Expr) bool {
+	call, ok := stripParens(expr).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	return isPackageFuncMatch(pass, call, "errors", func(name string) bool { return name == "New" }) ||
+		isPackageFuncMatch(pass, call, "fmt", func(name string) bool { return name == "Errorf" })
 }
 
 func switchTagUsesReceiver(pass *analysis.Pass, tag ast.Expr, receiverName string) bool {
@@ -248,54 +293,80 @@ func switchTagUsesReceiver(pass *analysis.Pass, tag ast.Expr, receiverName strin
 // that appear as named constants in switch case clauses.
 // Returns "" if the expression is not a resolvable constant.
 func resolveConstantValue(pass *analysis.Pass, expr ast.Expr) string {
+	val, _ := resolveConstantValueOK(pass, expr)
+	return val
+}
+
+func resolveConstantValueOK(pass *analysis.Pass, expr ast.Expr) (string, bool) {
+	if pass == nil || pass.TypesInfo == nil || expr == nil {
+		return "", false
+	}
 	var obj types.Object
-	switch e := expr.(type) {
+	switch e := stripParens(expr).(type) {
 	case *ast.Ident:
 		obj = pass.TypesInfo.Uses[e]
 	case *ast.SelectorExpr:
 		obj = pass.TypesInfo.Uses[e.Sel]
 	default:
-		return ""
+		return "", false
 	}
 	if obj == nil {
-		return ""
+		return "", false
 	}
 	constObj, ok := obj.(*types.Const)
 	if !ok {
-		return ""
+		return "", false
 	}
 	val := constObj.Val()
 	switch val.Kind() {
 	case constant.String:
-		return constant.StringVal(val)
+		return constant.StringVal(val), true
 	case constant.Int:
-		return val.ExactString()
+		return val.ExactString(), true
 	default:
-		return ""
+		return "", false
 	}
 }
 
 // extractLiteralString extracts a comparable string from a case expression.
-// Handles string literals (unquoted) and int literals (raw decimal).
-func extractLiteralString(expr ast.Expr) string {
-	switch e := expr.(type) {
+// Handles string literals (including empty ""), normalized integer literals
+// (decimal/hex/octal/binary), and unary +/- integer literals.
+func extractLiteralString(expr ast.Expr) (string, bool) {
+	switch e := stripParens(expr).(type) {
 	case *ast.BasicLit:
 		switch e.Kind {
 		case token.STRING:
 			s, err := strconv.Unquote(e.Value)
 			if err != nil {
-				return e.Value
+				return e.Value, true
 			}
-			return s
+			return s, true
 		case token.INT:
-			return e.Value
+			if n, err := strconv.ParseInt(e.Value, 0, 64); err == nil {
+				return strconv.FormatInt(n, 10), true
+			}
+			return e.Value, true
 		default:
-			return ""
+			return "", false
 		}
-	case *ast.ParenExpr:
-		return extractLiteralString(e.X)
+	case *ast.UnaryExpr:
+		if e.Op != token.SUB && e.Op != token.ADD {
+			return "", false
+		}
+		inner, ok := extractLiteralString(e.X)
+		if !ok {
+			return "", false
+		}
+		n, err := strconv.ParseInt(inner, 10, 64)
+		if err != nil {
+			return "", false
+		}
+		if e.Op == token.SUB {
+			n = -n
+		}
+		return strconv.FormatInt(n, 10), true
 	}
-	return ""
+	return "", false
 }
 
 // findPackageCUESchema searches the package directory for files matching
@@ -427,16 +498,62 @@ func lookupWithOptional(root cue.Value, path string) (cue.Value, error) {
 // walkDisjunction recursively walks a CUE value's disjunction tree,
 // collecting concrete string and int leaf values.
 func walkDisjunction(v cue.Value, out *[]string) {
+	walkConstrainedDisjunction(v, v, out)
+}
+
+func walkConstrainedDisjunction(root, v cue.Value, out *[]string) {
 	op, args := v.Expr()
-	if op == cue.OrOp && len(args) >= 2 {
+	switch op {
+	case cue.OrOp:
 		for _, arg := range args {
-			walkDisjunction(arg, out)
+			walkConstrainedDisjunction(root, arg, out)
+		}
+		return
+	case cue.AndOp:
+		var branches [][]cue.Value
+		for _, arg := range args {
+			var vals []cue.Value
+			collectDisjunctionLeafValues(arg, &vals)
+			if len(vals) > 0 {
+				branches = append(branches, vals)
+			}
+		}
+		if len(branches) > 0 {
+			for _, candidate := range branches[0] {
+				if root.Unify(candidate).Validate(cue.Concrete(true)) != nil {
+					continue
+				}
+				if s, ok := cueValueToString(candidate); ok {
+					*out = append(*out, s)
+				}
+			}
+			return
+		}
+	}
+
+	if root.Unify(v).Validate(cue.Concrete(true)) == nil {
+		if s, ok := cueValueToString(v); ok {
+			*out = append(*out, s)
+		}
+	}
+}
+
+func collectDisjunctionLeafValues(v cue.Value, out *[]cue.Value) {
+	op, args := v.Expr()
+	switch op {
+	case cue.OrOp:
+		for _, arg := range args {
+			collectDisjunctionLeafValues(arg, out)
+		}
+		return
+	case cue.AndOp:
+		for _, arg := range args {
+			collectDisjunctionLeafValues(arg, out)
 		}
 		return
 	}
-
-	if s, ok := cueValueToString(v); ok {
-		*out = append(*out, s)
+	if _, ok := cueValueToString(v); ok {
+		*out = append(*out, v)
 	}
 }
 
@@ -475,6 +592,20 @@ func sanitizeForPattern(s string) string {
 // files — each file may have its own package declaration, but the combined
 // content is compiled as a single CUE compilation unit.
 func stripCUEPackageDecl(data []byte) []byte {
+	parsed, err := cueparser.ParseFile("", data, cueparser.ParseComments)
+	if err == nil && parsed != nil {
+		filtered := make([]cueast.Decl, 0, len(parsed.Decls))
+		for _, decl := range parsed.Decls {
+			if _, isPkg := decl.(*cueast.Package); isPkg {
+				continue
+			}
+			filtered = append(filtered, decl)
+		}
+		parsed.Decls = filtered
+		if formatted, fmtErr := cueformat.Node(parsed); fmtErr == nil {
+			return formatted
+		}
+	}
 	result := make([]byte, 0, len(data))
 	for line := range bytes.SplitSeq(data, []byte("\n")) {
 		if bytes.HasPrefix(bytes.TrimSpace(line), []byte("package ")) {

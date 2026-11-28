@@ -22,6 +22,7 @@ type semanticTraversalContext struct {
 	ssaRes             *ssaResult
 	calleeSummaryCache *sync.Map
 	productionNode     bool
+	excludedPath       bool
 }
 
 type semanticPostTraversalContext struct {
@@ -36,6 +37,9 @@ type semanticPostTraversalContext struct {
 }
 
 func runSemanticTraversalRoutes(context *semanticTraversalContext) error {
+	if context.excludedPath {
+		return nil
+	}
 	for _, owner := range semanticOwnerRegistry() {
 		if owner.Traversal == nil {
 			continue

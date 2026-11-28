@@ -233,10 +233,10 @@ func resolveReturnTypeValidateInfo(pass *analysis.Pass, fn *ast.FuncDecl) return
 	if retType == nil {
 		retType = sig.Results().At(0).Type()
 	}
-	if ptr, ok := retType.(*types.Pointer); ok {
-		retType = ptr.Elem()
-	}
 	retType = types.Unalias(retType)
+	if ptr, ok := retType.(*types.Pointer); ok {
+		retType = types.Unalias(ptr.Elem())
+	}
 
 	info := returnTypeValidateInfo{
 		HasValidate: hasValidateMethod(retType),
@@ -254,10 +254,10 @@ func resolveReturnTypeValidateInfo(pass *analysis.Pass, fn *ast.FuncDecl) return
 }
 
 func typeIdentityKey(t types.Type) string {
-	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
-	}
 	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
 	return types.TypeString(t, func(pkg *types.Package) string {
 		if pkg == nil {
 			return ""

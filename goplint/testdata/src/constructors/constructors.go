@@ -80,12 +80,10 @@ type baseError struct{}
 
 func (baseError) Error() string { return "base" }
 
-// EmbeddedErrImpl embeds baseError which provides Error() via promotion.
-// Currently flagged as missing constructor because trackMethods only sees
-// explicitly declared methods, not promoted ones. This documents the gap:
-// structs implementing error via embedding are NOT detected as error types
-// unless their name ends with "Error".
-type EmbeddedErrImpl struct { // want `exported struct constructors\.EmbeddedErrImpl has no NewEmbeddedErrImpl\(\) constructor`
+// EmbeddedErrImpl embeds baseError which provides Error() string via promotion.
+// Type-checked method-set lookup detects the promoted Error() contract, so
+// EmbeddedErrImpl is recognized as an error type and exempt from missing-constructor.
+type EmbeddedErrImpl struct {
 	baseError
 	Detail string // want `struct field constructors\.EmbeddedErrImpl\.Detail uses primitive type string`
 }
