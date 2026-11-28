@@ -112,12 +112,17 @@ func runWithState(pass *analysis.Pass, state *flagState) (any, error) {
 	// Package filter: if include_packages is configured and this package
 	// doesn't match, run only fact-exporting traversal (for cross-package
 	// resolution) and skip all diagnostic emission.
+	shouldAnalyze := cfg.ShouldAnalyzePackage(pass.Pkg.Path())
 	var protocolSSA *ssaResult
 	if needsProtocolSummaryFacts(rc) {
-		protocolSSA = state.ssaBuilder(pass)
-		exportProtocolSummaryFacts(pass, protocolSSA)
+		if packageNeedsProtocolSummaryExport(pass) {
+			protocolSSA = state.ssaBuilder(pass)
+			exportProtocolSummaryFacts(pass, protocolSSA)
+		} else if shouldAnalyze && packageReferencesAnyValidatableType(pass) {
+			protocolSSA = state.ssaBuilder(pass)
+		}
 	}
-	if !cfg.ShouldAnalyzePackage(pass.Pkg.Path()) {
+	if !shouldAnalyze {
 		runFactExportOnly(pass)
 		return nil, nil
 	}
@@ -129,7 +134,7 @@ func runWithState(pass *analysis.Pass, state *flagState) (any, error) {
 	needs := deriveRunNeeds(rc)
 	collectors := newRunCollectors(rc, needs)
 	ssaRes := protocolSSA
-	if rc.checkCastValidation && ssaRes == nil {
+	if rc.checkCastValidation && ssaRes == nil && packageReferencesAnyValidatableType(pass) {
 		// Canonical validation effects and alias identities share one SSA view
 		// for every function and closure in the package.
 		ssaRes = state.ssaBuilder(pass)

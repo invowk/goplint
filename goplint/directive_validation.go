@@ -185,9 +185,34 @@ func hasMethodDirective(pass *analysis.Pass, method *ast.FuncDecl, key string) b
 		if file == nil || method.Pos() < file.Pos() || method.End() > file.End() {
 			continue
 		}
+		if !fileContainsDirectivePrefix(file) {
+			return false
+		}
 		for _, site := range collectDirectiveSites(pass, file) {
 			if site.attachment == directiveAttachmentMethod && site.anchor == method {
 				return hasDirectiveKeyFromGroups(site.groups, key)
+			}
+		}
+	}
+	return false
+}
+
+func fileContainsDirectivePrefix(file *ast.File) bool {
+	if file == nil {
+		return false
+	}
+	for _, group := range file.Comments {
+		if group == nil {
+			continue
+		}
+		for _, comment := range group.List {
+			if comment == nil {
+				continue
+			}
+			if strings.Contains(comment.Text, "goplint:") ||
+				strings.Contains(comment.Text, "plint:") ||
+				strings.Contains(comment.Text, "nolint:") {
+				return true
 			}
 		}
 	}

@@ -163,7 +163,7 @@ func (s interprocSolver) evaluateCastPathIFDS(input interprocCastPathInput) inte
 				funcKey = "cfg.cast"
 			}
 			if s.pass != nil {
-				graph = buildInterprocSupergraphFromCFGWithResolution(s.pass, input.CFG, funcKey)
+				graph = buildInterprocSupergraphFromCFGWithSSA(s.pass, s.ssa, input.CFG, funcKey)
 			} else {
 				graph = buildInterprocSupergraphFromCFG(input.CFG, funcKey)
 			}
@@ -218,6 +218,7 @@ func (s interprocSolver) evaluateCastPathIFDS(input interprocCastPathInput) inte
 							input.Target,
 							input.SummaryStack,
 							s.calleeSummaryCache,
+							s.ssa,
 						)
 					}
 					if nodeID.Kind == interprocNodeKindReturn {
@@ -604,6 +605,7 @@ func ubvGraphNodeEdgeTag(
 	state protocolAbstractState,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
 	if node == nil || nodeID.Kind == interprocNodeKindReturn {
 		return ideEdgeFuncIdentity, pathOutcomeReasonNone
@@ -647,13 +649,14 @@ func ubvGraphNodeEdgeTag(
 			target,
 			summaryStack,
 			calleeSummaryCache,
+			ssaResults...,
 		)
 	}
 	if !state.validationRequired() {
 		return ideEdgeFuncIdentity, pathOutcomeReasonNone
 	}
 	escapeOutcome, escapeReason := callUsesTargetOutcomeWithSummaryStack(
-		pass, call, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache,
+		pass, call, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, ssaResults...,
 	)
 	if escapeOutcome == pathOutcomeInconclusive {
 		return ideEdgeFuncIdentity, escapeReason

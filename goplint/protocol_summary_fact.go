@@ -79,6 +79,156 @@ func (f *ProtocolSummaryFact) String() string {
 	)
 }
 
+func packageReferencesAnyValidatableType(pass *analysis.Pass) bool {
+	if pass == nil || pass.TypesInfo == nil {
+		return false
+	}
+	seen := make(map[types.Type]bool)
+	var checkType func(t types.Type) bool
+	checkType = func(t types.Type) bool {
+		if t == nil || seen[t] {
+			return false
+		}
+		seen[t] = true
+		if hasValidateMethod(t) {
+			return true
+		}
+		switch unwrapped := types.Unalias(t).(type) {
+		case *types.Pointer:
+			return checkType(unwrapped.Elem())
+		case *types.Slice:
+			return checkType(unwrapped.Elem())
+		case *types.Array:
+			return checkType(unwrapped.Elem())
+		case *types.Map:
+			return checkType(unwrapped.Key()) || checkType(unwrapped.Elem())
+		case *types.Chan:
+			return checkType(unwrapped.Elem())
+		case *types.Named:
+			if typeArgs := unwrapped.TypeArgs(); typeArgs != nil {
+				for arg := range typeArgs.Types() {
+					if checkType(arg) {
+						return true
+					}
+				}
+			}
+			return checkType(unwrapped.Underlying())
+		case *types.Tuple:
+			for variable := range unwrapped.Variables() {
+				if checkType(variable.Type()) {
+					return true
+				}
+			}
+		case *types.Signature:
+			if unwrapped.Recv() != nil && checkType(unwrapped.Recv().Type()) {
+				return true
+			}
+			if checkType(unwrapped.Params()) || checkType(unwrapped.Results()) {
+				return true
+			}
+			if typeParams := unwrapped.TypeParams(); typeParams != nil {
+				for tp := range typeParams.TypeParams() {
+					if checkType(tp) {
+						return true
+					}
+				}
+			}
+			if recvTypeParams := unwrapped.RecvTypeParams(); recvTypeParams != nil {
+				for tp := range recvTypeParams.TypeParams() {
+					if checkType(tp) {
+						return true
+					}
+				}
+			}
+		case *types.Struct:
+			for field := range unwrapped.Fields() {
+				if checkType(field.Type()) {
+					return true
+				}
+			}
+		case *types.TypeParam:
+			if _, ok := resolveProtocolValidateMethod(types.NewPointer(unwrapped)); ok {
+				return true
+			}
+			return checkType(unwrapped.Constraint())
+		case *types.Interface:
+			for embedded := range unwrapped.EmbeddedTypes() {
+				if checkType(embedded) {
+					return true
+				}
+			}
+			for method := range unwrapped.ExplicitMethods() {
+				if checkType(method.Type()) {
+					return true
+				}
+			}
+		case *types.Union:
+			for term := range unwrapped.Terms() {
+				if checkType(term.Type()) {
+					return true
+				}
+				if _, ok := resolveProtocolValidateMethod(types.NewPointer(term.Type())); ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, obj := range pass.TypesInfo.Defs {
+		if obj != nil && checkType(obj.Type()) {
+			return true
+		}
+	}
+	for _, tv := range pass.TypesInfo.Types {
+		if checkType(tv.Type) {
+			return true
+		}
+	}
+	return false
+}
+
+func packageNeedsProtocolSummaryExport(pass *analysis.Pass) bool {
+	if pass == nil || pass.TypesInfo == nil || pass.Pkg == nil {
+		return false
+	}
+	for _, file := range pass.Files {
+		for _, declaration := range file.Decls {
+			fn, ok := declaration.(*ast.FuncDecl)
+			if !ok || fn.Name == nil {
+				continue
+			}
+			object, ok := pass.TypesInfo.Defs[fn.Name].(*types.Func)
+			if !ok || !object.Exported() || protocolSummaryExcludedFunctionName(object.Name()) {
+				continue
+			}
+			if len(protocolSummaryRelevantInputSlots(object)) > 0 || signatureMayExportResultValidation(object.Type()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func signatureMayExportResultValidation(typ types.Type) bool {
+	sig, ok := typ.(*types.Signature)
+	if !ok || sig == nil || sig.Results() == nil || sig.Results().Len() < 2 {
+		return false
+	}
+	hasError := false
+	hasValidatable := false
+	for v := range sig.Results().Variables() {
+		resType := v.Type()
+		if isErrorType(resType) {
+			hasError = true
+			continue
+		}
+		if hasValidateMethod(resType) {
+			hasValidatable = true
+		}
+	}
+	return hasError && hasValidatable
+}
+
 func exportProtocolSummaryFacts(pass *analysis.Pass, ssaRes *ssaResult) {
 	if pass == nil || !ssaRes.availability().ready() {
 		return
@@ -98,7 +248,7 @@ func exportProtocolSummaryFacts(pass *analysis.Pass, ssaRes *ssaResult) {
 			if !resolution.Availability.ready() {
 				continue
 			}
-			fact := buildCompleteProtocolSummaryFact(pass, object, resolution.Function, mayReturn)
+			fact := buildCompleteProtocolSummaryFact(pass, ssaRes, object, resolution.Function, mayReturn)
 			if fact.Complete && len(fact.Effects) > 0 {
 				pass.ExportObjectFact(object, &fact)
 			}
@@ -108,6 +258,7 @@ func exportProtocolSummaryFacts(pass *analysis.Pass, ssaRes *ssaResult) {
 
 func buildCompleteProtocolSummaryFact(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	function *types.Func,
 	ssaFunction *ssa.Function,
 	mayReturn map[string]bool,
@@ -132,7 +283,7 @@ func buildCompleteProtocolSummaryFact(
 		}
 	}
 
-	declaration := findFuncDeclForObject(pass, function)
+	declaration := findFuncDeclForObjectWithSSA(pass, ssaRes, function)
 	if declaration == nil || declaration.Body == nil || !protocolSummaryBodyIsStraightLine(declaration.Body) {
 		if len(slots) > 0 {
 			fact.Effects = nil

@@ -120,6 +120,7 @@ func inspectUnvalidatedCastsCFA(
 		castInput := interprocCastPathInput{
 			Decl:            fn,
 			CFG:             funcCFG,
+			ParentMap:       parentMap,
 			DefBlock:        defBlock,
 			DefIdx:          defIdx,
 			Target:          ac.target,

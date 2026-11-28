@@ -242,6 +242,7 @@ func callUsesTargetOutcomeWithSummaryStack(
 	methodCalls methodValueValidateCallSet,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (pathOutcome, pathOutcomeReason) {
 	if call == nil {
 		return pathOutcomeSafe, pathOutcomeReasonNone
@@ -276,7 +277,7 @@ func callUsesTargetOutcomeWithSummaryStack(
 		return pathOutcomeSafe, pathOutcomeReasonNone
 	}
 	summary, ok, summaryReason := callCalleeSummaryForTargetWithStack(
-		pass, call, target, stackScopeFromMap(summaryStack), calleeSummaryCache,
+		pass, call, target, stackScopeFromMap(summaryStack, ssaResults...), calleeSummaryCache,
 	)
 	if !ok {
 		if !callUsesInterfaceDispatch(pass, call) {
@@ -327,9 +328,10 @@ func isVarEscapeTargetOutcomeWithSummaryStack(
 	methodCalls methodValueValidateCallSet,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (pathOutcome, pathOutcomeReason) {
 	return isVarEscapeTargetOutcomeWithSummaryStackMode(
-		pass, node, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, true,
+		pass, node, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, true, ssaResults...,
 	)
 }
 
@@ -342,9 +344,10 @@ func isVarEscapeTargetOutcomeWithoutCalls(
 	methodCalls methodValueValidateCallSet,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (pathOutcome, pathOutcomeReason) {
 	return isVarEscapeTargetOutcomeWithSummaryStackMode(
-		pass, node, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, false,
+		pass, node, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, false, ssaResults...,
 	)
 }
 
@@ -358,6 +361,7 @@ func isVarEscapeTargetOutcomeWithSummaryStackMode(
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
 	includeCalls bool,
+	ssaResults ...*ssaResult,
 ) (pathOutcome, pathOutcomeReason) {
 	escaped := false
 	reason := pathOutcomeReasonNone
@@ -394,7 +398,7 @@ func isVarEscapeTargetOutcomeWithSummaryStackMode(
 			if !includeCalls {
 				return false
 			}
-			callOutcome, callReason := callUsesTargetOutcomeWithSummaryStack(pass, stmt.Call, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache)
+			callOutcome, callReason := callUsesTargetOutcomeWithSummaryStack(pass, stmt.Call, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, ssaResults...)
 			if callOutcome == pathOutcomeInconclusive {
 				reason = callReason
 				escaped = true
@@ -432,7 +436,7 @@ func isVarEscapeTargetOutcomeWithSummaryStackMode(
 				return false
 			}
 		case *ast.CallExpr:
-			callOutcome, callReason := callUsesTargetOutcomeWithSummaryStack(pass, stmt, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache)
+			callOutcome, callReason := callUsesTargetOutcomeWithSummaryStack(pass, stmt, target, syncLits, syncCalls, methodCalls, summaryStack, calleeSummaryCache, ssaResults...)
 			if callOutcome == pathOutcomeInconclusive {
 				reason = callReason
 				escaped = true

@@ -33,7 +33,6 @@ type (
 	protocolAliasAnalysis struct {
 		interner *protocolIdentityInterner
 		before   map[ssa.Instruction]protocolAliasSnapshot
-		after    map[ssa.Instruction]protocolAliasSnapshot
 	}
 )
 
@@ -41,7 +40,6 @@ func analyzeProtocolAliases(fn *ssa.Function, interner *protocolIdentityInterner
 	analysis := &protocolAliasAnalysis{
 		interner: interner,
 		before:   make(map[ssa.Instruction]protocolAliasSnapshot),
-		after:    make(map[ssa.Instruction]protocolAliasSnapshot),
 	}
 	if fn == nil || interner == nil || len(fn.Blocks) == 0 {
 		return analysis
@@ -72,7 +70,6 @@ func analyzeProtocolAliases(fn *ssa.Function, interner *protocolIdentityInterner
 		for _, instruction := range block.Instrs {
 			analysis.before[instruction] = state.clone()
 			state = transferProtocolAliasInstruction(state, instruction, block, out, reached, interner)
-			analysis.after[instruction] = state.clone()
 		}
 		if previous, exists := out[block]; exists && previous.equal(state) {
 			continue

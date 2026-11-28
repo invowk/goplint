@@ -12,7 +12,16 @@ import (
 	"testing"
 
 	"github.com/invowk/goplint/internal/soundnessevidence"
+	"golang.org/x/tools/go/analysis/analysistest"
 )
+
+type cachedSemanticProductionEntry struct {
+	once      sync.Once
+	execution semanticProductionExecution
+	err       error
+}
+
+var semanticProductionCache sync.Map // category string -> *cachedSemanticProductionEntry
 
 type semanticProductionExecution struct {
 	hits   map[string]map[string]int
@@ -324,6 +333,25 @@ func executeSemanticProductionEvidence(
 ) semanticProductionExecution {
 	t.Helper()
 
+	entryAny, _ := semanticProductionCache.LoadOrStore(category, &cachedSemanticProductionEntry{})
+	entry, ok := entryAny.(*cachedSemanticProductionEntry)
+	if !ok {
+		t.Fatalf("unexpected cache entry type %T", entryAny)
+	}
+	entry.once.Do(func() {
+		entry.execution, entry.err = computeSemanticProductionEvidence(rule, category, oracle)
+	})
+	if entry.err != nil {
+		t.Fatal(entry.err)
+	}
+	return entry.execution
+}
+
+func computeSemanticProductionEvidence(
+	rule semanticRuleSpec,
+	category string,
+	oracle semanticOracleSpec,
+) (semanticProductionExecution, error) {
 	execution := semanticProductionExecution{
 		hits:   make(map[string]map[string]int),
 		traces: &semanticEvidenceTraceRecorder{},
@@ -331,19 +359,29 @@ func executeSemanticProductionEvidence(
 	fixtures := semanticOracleFixtures(oracle)
 	for _, fixture := range fixtures {
 		harness := newAnalyzerHarness()
-		resetFlags(t, harness)
-		configureSemanticOracleRun(t, harness.Analyzer, rule, category, fixture)
+		resetFlagStateDefaults(harness.state)
+		if err := configureSemanticOracleRunErr(harness.Analyzer, rule, category, fixture); err != nil {
+			return semanticProductionExecution{}, err
+		}
 		harness.state.semanticEvidenceObserver = func(event semanticEvidenceTraceEvent) {
 			event.CaseID = fixture
 			execution.traces.observe(event)
 		}
-		_, _, results := collectDiagnosticsForPackages(t, harness.Analyzer, fixture)
+		analysistestParallelLimiter <- struct{}{}
+		collector := &analysisErrorCollector{}
+		results := analysistest.Run(collector, analysistest.TestData(), harness.Analyzer, fixture)
+		<-analysistestParallelLimiter
+		if len(results) == 0 {
+			if errs := collector.errorList(); len(errs) > 0 {
+				return semanticProductionExecution{}, fmt.Errorf("category %q fixture %q analysistest errors: %v", category, fixture, errs)
+			}
+		}
 		for _, result := range results {
 			if result == nil || result.Pass == nil {
 				continue
 			}
 			if result.Err != nil {
-				t.Fatalf("category %q fixture %q analysis error: %v", category, fixture, result.Err)
+				return semanticProductionExecution{}, fmt.Errorf("category %q fixture %q analysis error: %w", category, fixture, result.Err)
 			}
 			spansByFile := collectFunctionSpans(result.Pass)
 			for _, diagnostic := range result.Diagnostics {
@@ -358,7 +396,7 @@ func executeSemanticProductionEvidence(
 			}
 		}
 	}
-	return execution
+	return execution, nil
 }
 
 func (recorder *semanticEvidenceTraceRecorder) observe(event semanticEvidenceTraceEvent) {

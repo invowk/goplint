@@ -11,17 +11,14 @@ import (
 func TestCanonicalRepoPatternsStayClean(t *testing.T) {
 	t.Parallel()
 
-	castDiags := runRepoPatternDiagnostics(t, func(analyzer *analysis.Analyzer) {
+	diags := runRepoPatternDiagnostics(t, func(analyzer *analysis.Analyzer) {
 		setFlag(t, analyzer, "check-cast-validation", "true")
-	})
-	assertNoCategory(t, castDiags, CategoryUnvalidatedCast)
-	assertNoCategory(t, castDiags, CategoryUnvalidatedCastInconclusive)
-
-	constructorDiags := runRepoPatternDiagnostics(t, func(analyzer *analysis.Analyzer) {
 		setFlag(t, analyzer, "check-constructor-validates", "true")
 	})
-	assertNoCategory(t, constructorDiags, CategoryMissingConstructorValidate)
-	assertNoCategory(t, constructorDiags, CategoryMissingConstructorValidateInc)
+	assertNoCategory(t, diags, CategoryUnvalidatedCast)
+	assertNoCategory(t, diags, CategoryUnvalidatedCastInconclusive)
+	assertNoCategory(t, diags, CategoryMissingConstructorValidate)
+	assertNoCategory(t, diags, CategoryMissingConstructorValidateInc)
 }
 
 func runRepoPatternDiagnostics(

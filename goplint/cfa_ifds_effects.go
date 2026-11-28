@@ -162,6 +162,7 @@ func postValidationTargetEffectWithSummaryStack(
 	target castTarget,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
 	if nodeHasAmbiguousTargetRelevantCallWithSummaryStack(
 		pass,
@@ -169,6 +170,7 @@ func postValidationTargetEffectWithSummaryStack(
 		target,
 		summaryStack,
 		calleeSummaryCache,
+		ssaResults...,
 	) {
 		return ideEdgeFuncIdentity, pathOutcomeReasonAmbiguousIdentity
 	}
@@ -190,6 +192,7 @@ func postValidationTargetEffectWithSummaryStack(
 		castTargetMatcher(pass, target),
 		summaryStack,
 		calleeSummaryCache,
+		ssaResults...,
 	)
 }
 
@@ -514,6 +517,7 @@ func nodeHasAmbiguousTargetRelevantCallWithSummaryStack(
 	target castTarget,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) bool {
 	if pass == nil || node == nil {
 		return false
@@ -532,7 +536,7 @@ func nodeHasAmbiguousTargetRelevantCallWithSummaryStack(
 			pass,
 			call,
 			slot.slot,
-			stackScopeFromMap(summaryStack),
+			stackScopeFromMap(summaryStack, ssaResults...),
 			calleeSummaryCache,
 		)
 		if summaryOK {
@@ -554,6 +558,7 @@ func postValidationReceiverEffectWithSummaryStack(
 	matcher validateReceiverMatcher,
 	summaryStack map[string]bool,
 	calleeSummaryCache *sync.Map,
+	ssaResults ...*ssaResult,
 ) (ideEdgeFuncTag, pathOutcomeReason) {
 	if nodeHasConcurrentReceiverCall(pass, node, matcher) {
 		return ideEdgeFuncIdentity, pathOutcomeReasonConcurrentMutation
@@ -569,7 +574,7 @@ func postValidationReceiverEffectWithSummaryStack(
 		pass,
 		call,
 		matcher,
-		stackScopeFromMap(summaryStack),
+		stackScopeFromMap(summaryStack, ssaResults...),
 		calleeSummaryCache,
 	)
 	if !ok {

@@ -125,6 +125,7 @@ func inspectConstructorValidates(
 			pathResult := pathSolver.EvaluateConstructorPath(pathInput)
 			pathResult = refiner.Refine(cfgRefinementRequest{
 				Pass:      pass,
+				SSAResult: ssaRes,
 				Position:  fn.Name.Pos(),
 				CFG:       buildProtocolCFG(pass, fn.Body, ssaRes),
 				Result:    pathResult,

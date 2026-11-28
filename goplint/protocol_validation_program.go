@@ -22,6 +22,7 @@ type protocolValidationProgram struct {
 	invocationsByCall   map[token.Pos][]protocolValidationInvocation
 	directCallPositions map[token.Pos]bool
 	ssaValues           cfgSSAValueIndex
+	ssaRes              *ssaResult
 }
 
 func buildProtocolValidationProgram(
@@ -32,10 +33,17 @@ func buildProtocolValidationProgram(
 	if pass == nil || ssaRes == nil || !ssaRes.availability().ready() || ssaRes.Pkg == nil || ssaRes.Pkg.Prog == nil {
 		return newProtocolValidationProgram()
 	}
-	ssaRes.validationOnce.Do(func() {
-		ssaRes.validationBase = buildProtocolValidationBase(pass, ssaRes)
-	})
-	program := cloneProtocolValidationProgram(ssaRes.validationBase)
+	var base protocolValidationProgram
+	if ssaRes.pass == pass {
+		ssaRes.validationOnce.Do(func() {
+			ssaRes.validationBase = buildProtocolValidationBase(pass, ssaRes)
+		})
+		base = ssaRes.validationBase
+	} else {
+		base = buildProtocolValidationBase(pass, ssaRes)
+	}
+	program := cloneProtocolValidationProgram(base)
+	program.ssaRes = ssaRes
 	if len(methodCalls) == 0 {
 		return program
 	}
@@ -102,16 +110,14 @@ func newProtocolValidationProgram() protocolValidationProgram {
 
 func buildProtocolValidationBase(pass *analysis.Pass, ssaRes *ssaResult) protocolValidationProgram {
 	program := newProtocolValidationProgram()
-	interners := make(map[*ssa.Function]*protocolIdentityInterner)
 	for _, fn := range protocolPackageFunctions(ssaRes) {
 		interner := newProtocolIdentityInterner()
-		interners[fn] = interner
 		for _, invocation := range collectProtocolValidationInvocations(fn, interner) {
 			position := protocolCallInstructionPosition(invocation.Call)
 			program.directCallPositions[position] = true
 			invocation.CallSite = fmt.Sprintf("%s@%d", protocolProcedureKey(fn), position)
 			invocation.SummaryProvenance = protocolValidationDirectProvenance
-			invocation.ReceiverExpr = protocolValidationReceiverExpr(pass, position, nil)
+			invocation.ReceiverExpr = protocolValidationReceiverExprWithSSA(pass, ssaRes, position, nil)
 			resultKey := cfgSSAValueKey(invocation.Result)
 			if resultKey != "" {
 				program.invocationsByResult[resultKey] = append(program.invocationsByResult[resultKey], invocation)
@@ -178,14 +184,15 @@ func protocolResultSummaryInvocations(
 	if !ok {
 		return nil
 	}
-	fact := buildProtocolSummaryFact("", function.Name(), callee)
-	if function.Pkg() != nil {
-		fact.PackagePath = function.Pkg().Path()
-	}
+	var fact ProtocolSummaryFact
 	if function.Pkg() != pass.Pkg {
-		fact = ProtocolSummaryFact{}
 		if pass.ImportObjectFact == nil || !pass.ImportObjectFact(function, &fact) {
 			return nil
+		}
+	} else {
+		fact = buildProtocolSummaryFact("", function.Name(), callee)
+		if function.Pkg() != nil {
+			fact.PackagePath = function.Pkg().Path()
 		}
 	}
 	if function.Pkg() == nil || validateProtocolSummaryFact(&fact, function) != 0 {
@@ -467,12 +474,13 @@ func protocolSSAErrorResult(call ssa.CallInstruction) ssa.Value {
 	return nil
 }
 
-func protocolValidationReceiverExpr(
+func protocolValidationReceiverExprWithSSA(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	position token.Pos,
 	methodCalls methodValueValidateCallSet,
 ) ast.Expr {
-	call := protocolASTCallAtPosition(pass, position)
+	call := protocolASTCallAtPositionWithSSA(pass, ssaRes, position)
 	if call == nil {
 		return nil
 	}
@@ -486,9 +494,24 @@ func protocolValidationReceiverExpr(
 	return selector.X
 }
 
-func protocolASTCallAtPosition(pass *analysis.Pass, position token.Pos) *ast.CallExpr {
+func protocolASTCallAtPositionWithSSA(pass *analysis.Pass, ssaRes *ssaResult, position token.Pos) *ast.CallExpr {
 	if pass == nil || !position.IsValid() {
 		return nil
+	}
+	if ssaRes != nil && ssaRes.pass == pass {
+		ssaRes.astCallOnce.Do(func() {
+			byLparen := make(map[token.Pos]*ast.CallExpr)
+			for _, file := range pass.Files {
+				ast.Inspect(file, func(node ast.Node) bool {
+					if call, ok := node.(*ast.CallExpr); ok && call.Lparen.IsValid() {
+						byLparen[call.Lparen] = call
+					}
+					return true
+				})
+			}
+			ssaRes.astCallByLparen = byLparen
+		})
+		return ssaRes.astCallByLparen[position]
 	}
 	for _, file := range pass.Files {
 		var exact *ast.CallExpr
@@ -618,7 +641,7 @@ func (program protocolValidationProgram) targetFailureDischargesObligationOnEdge
 			!protocolStatementReferencesTarget(pass, statement, target) {
 			return true
 		}
-		if protocolValidationFailureDischargesObligation(pass, parentMap, target, fact.Invocation) {
+		if protocolValidationFailureDischargesObligation(pass, program.ssaRes, parentMap, target, fact.Invocation) {
 			return true
 		}
 	}
@@ -627,6 +650,7 @@ func (program protocolValidationProgram) targetFailureDischargesObligationOnEdge
 
 func protocolValidationFailureDischargesObligation(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	parentMap map[ast.Node]ast.Node,
 	target castTarget,
 	invocation protocolValidationInvocation,
@@ -634,7 +658,7 @@ func protocolValidationFailureDischargesObligation(
 	if pass == nil || len(parentMap) == 0 || target.originExpr == nil || invocation.Call == nil {
 		return false
 	}
-	call := protocolASTCallAtPosition(pass, protocolCallInstructionPosition(invocation.Call))
+	call := protocolASTCallAtPositionWithSSA(pass, ssaRes, protocolCallInstructionPosition(invocation.Call))
 	if call == nil {
 		return false
 	}

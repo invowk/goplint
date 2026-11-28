@@ -132,6 +132,7 @@ func (s interprocSolver) evaluateConstructorPathIFDS(input interprocConstructorP
 						target,
 						input.SummaryStack,
 						s.calleeSummaryCache,
+						s.ssa,
 					)
 				}
 				if !state.validationRequired() || state.Result == protocolErrorResultNonNil {

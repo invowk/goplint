@@ -121,9 +121,11 @@ func (s interprocSolver) evaluateUBVCrossBlockIFDS(input interprocUBVCrossBlockI
 	if funcKey == "cfg.ubv." {
 		funcKey = "cfg.ubv"
 	}
-	graph := buildInterprocSupergraphFromReachableBlocks(input.DefBlock, funcKey)
+	var graph interprocSupergraph
 	if s.pass != nil {
-		graph = buildInterprocSupergraphFromReachableBlocksWithResolution(s.pass, input.DefBlock, funcKey)
+		graph = buildInterprocSupergraphFromReachableBlocksWithSSA(s.pass, s.ssa, input.DefBlock, funcKey)
+	} else {
+		graph = buildInterprocSupergraphFromReachableBlocks(input.DefBlock, funcKey)
 	}
 	validationProgram := buildProtocolValidationProgram(s.pass, s.ssa, input.MethodCalls)
 	start := interprocNodeID{
@@ -193,6 +195,7 @@ func (s interprocSolver) evaluateUBVCrossBlockIFDS(input interprocUBVCrossBlockI
 				state,
 				input.SummaryStack,
 				s.calleeSummaryCache,
+				s.ssa,
 			)
 		},
 		func(nodeID interprocNodeID, _ ast.Node, state protocolAbstractState) bool {

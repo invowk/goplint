@@ -60,6 +60,17 @@ func extractSSAWitnessConstraintsWithControl(
 	path []int32,
 	control protocolAnalysisControl,
 ) (cfgSSAConstraintFormula, bool) {
+	return extractSSAWitnessConstraintsWithSSAControl(pass, nil, cfg, path, control)
+}
+
+//plint:ignore -- internal SSA helper
+func extractSSAWitnessConstraintsWithSSAControl(
+	pass *analysis.Pass,
+	ssaRes *ssaResult,
+	cfg *gocfg.CFG,
+	path []int32,
+	control protocolAnalysisControl,
+) (cfgSSAConstraintFormula, bool) {
 	if feasibilityDeadlineReached(control) {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -69,7 +80,7 @@ func extractSSAWitnessConstraintsWithControl(
 	if cfg == nil || len(path) < 2 {
 		return cfgSSAConstraintFormula{alternatives: [][]cfgPredicateConstraint{{}}}, false
 	}
-	valueIndex, expired := buildCFGSSAValueIndexWithControl(pass, control)
+	valueIndex, expired := buildCFGSSAValueIndexWithSSAControl(pass, ssaRes, control)
 	if expired {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -133,6 +144,16 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 	witness cfgWitnessRecord,
 	control protocolAnalysisControl,
 ) (cfgSSAConstraintFormula, bool) {
+	return extractSSAConstraintsForWitnessRecordWithSSAControl(pass, nil, cfg, witness, control)
+}
+
+func extractSSAConstraintsForWitnessRecordWithSSAControl(
+	pass *analysis.Pass,
+	ssaRes *ssaResult,
+	cfg *gocfg.CFG,
+	witness cfgWitnessRecord,
+	control protocolAnalysisControl,
+) (cfgSSAConstraintFormula, bool) {
 	if feasibilityDeadlineReached(control) {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -140,8 +161,9 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 	if len(originPath) == 0 {
 		originPath = witness.CFGPath
 	}
-	prefix, expired := extractSSADominatingConstraintsForWitnessStartWithControl(
+	prefix, expired := extractSSADominatingConstraintsForWitnessStartWithSSAControl(
 		pass,
+		ssaRes,
 		cfg,
 		originPath,
 		control,
@@ -150,7 +172,7 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 		return prefix, expired
 	}
 	if len(witness.WitnessEdges) == 0 {
-		suffix, suffixExpired := extractSSAWitnessConstraintsWithControl(pass, cfg, witness.CFGPath, control)
+		suffix, suffixExpired := extractSSAWitnessConstraintsWithSSAControl(pass, ssaRes, cfg, witness.CFGPath, control)
 		if suffixExpired {
 			return cfgSSAConstraintFormula{}, true
 		}
@@ -184,14 +206,17 @@ func extractSSAConstraintsForWitnessRecordWithControl(
 	return cfgSSAFormulaAndWithControl(prefix, formula, control)
 }
 
-// extractSSADominatingConstraintsForWitnessStartWithControl recovers the
+// extractSSADominatingConstraintsForWitnessStartWithSSAControl recovers the
 // mandatory control prefix that precedes a fact created inside a branch. IFDS
 // starts a cast obligation at its definition block, so those entry-to-origin
 // predicates are not part of the forward witness edges. A branch polarity is
 // admitted only when its successor dominates the origin block; this makes the
 // predicate necessary on every path that can create the tracked fact.
-func extractSSADominatingConstraintsForWitnessStartWithControl(
+//
+//plint:ignore -- internal SSA helper
+func extractSSADominatingConstraintsForWitnessStartWithSSAControl(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	cfg *gocfg.CFG,
 	path []int32,
 	control protocolAnalysisControl,
@@ -209,7 +234,7 @@ func extractSSADominatingConstraintsForWitnessStartWithControl(
 	if !ok {
 		return cfgSSAUnsupportedFormula(), false
 	}
-	valueIndex, expired := buildCFGSSAValueIndexWithControl(pass, control)
+	valueIndex, expired := buildCFGSSAValueIndexWithSSAControl(pass, ssaRes, control)
 	if expired {
 		return cfgSSAConstraintFormula{}, true
 	}
@@ -672,18 +697,21 @@ func cfgSSAValueKey(value ssa.Value) string {
 	return fmt.Sprintf("%s|%T|%s", parent, value, value.Name())
 }
 
-func buildCFGSSAValueIndexWithControl(
+func buildCFGSSAValueIndexWithSSAControl(
 	pass *analysis.Pass,
+	ssaRes *ssaResult,
 	control protocolAnalysisControl,
 ) (cfgSSAValueIndex, bool) {
 	if feasibilityDeadlineReached(control) {
 		return newCFGSSAValueIndex(), true
 	}
-	ssaResult := buildSSAForPass(pass)
+	if !ssaRes.matchesPass(pass) {
+		ssaRes = buildSSAForPass(pass)
+	}
 	if feasibilityDeadlineReached(control) {
 		return newCFGSSAValueIndex(), true
 	}
-	return buildCFGSSAValueIndexFromResultWithControl(ssaResult, control)
+	return buildCFGSSAValueIndexFromResultWithControl(ssaRes, control)
 }
 
 func buildCFGSSAValueIndexFromResult(ssaResult *ssaResult) cfgSSAValueIndex {

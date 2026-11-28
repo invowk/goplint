@@ -334,7 +334,7 @@ func calleeSummaryForFuncSlotWithStack(
 			return entry.summary, entry.ok, entry.reason
 		}
 	}
-	if scope.ssa == nil {
+	if !scope.ssa.matchesPass(pass) {
 		scope.ssa = buildSSAForPass(pass)
 	}
 	pending := calleeSummaryEntry{
@@ -401,7 +401,7 @@ func deriveCalleeSummaryForSlotWithStack(
 	ubvSyncCalls := collectUBVClosureVarCalls(closureCalls)
 
 	ssaResult := scope.ssa
-	if ssaResult == nil {
+	if !ssaResult.matchesPass(pass) {
 		ssaResult = buildSSAForPass(pass)
 		scope.ssa = ssaResult
 	}

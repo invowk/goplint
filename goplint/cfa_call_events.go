@@ -52,8 +52,8 @@ type protocolCallEventIndex struct {
 }
 
 func buildProtocolCallEventIndex(pass *analysis.Pass, ssaRes *ssaResult) protocolCallEventIndex {
-	if ssaRes == nil {
-		return buildProtocolCallEventIndexUncached(pass, nil)
+	if ssaRes == nil || ssaRes.pass != pass {
+		return buildProtocolCallEventIndexUncached(pass, ssaRes)
 	}
 	ssaRes.callEventIndexOnce.Do(func() {
 		ssaRes.callEventIndex = buildProtocolCallEventIndexUncached(pass, ssaRes)

@@ -474,7 +474,14 @@ func compareGeneratedGoProgram(
 	perturbation generatedAnalyzerPerturbation,
 ) (generatedComparisonCounts, error) {
 	t.Helper()
+	return compareGeneratedGoProgramErr(program, maxStates, perturbation)
+}
 
+func compareGeneratedGoProgramErr(
+	program protocoloracle.Program,
+	maxStates int,
+	perturbation generatedAnalyzerPerturbation,
+) (generatedComparisonCounts, error) {
 	reference := protocoloracle.Interpret(program, maxStates)
 	counts := generatedComparisonCounts{}
 	for _, identity := range program.Identities {
@@ -483,7 +490,7 @@ func compareGeneratedGoProgram(
 			return generatedComparisonCounts{}, fmt.Errorf("generate Go for %s identity %d: %w", program.CaseID, identity, err)
 		}
 		source = perturbGeneratedSource(source, perturbation)
-		got, err := runGeneratedGoAnalyzerWithPerturbation(t, source, maxStates, perturbation)
+		got, err := runGeneratedGoAnalyzerWithPerturbationErr(source, maxStates, perturbation)
 		if err != nil {
 			return generatedComparisonCounts{}, fmt.Errorf("analyze %s identity %d: %w", program.CaseID, identity, err)
 		}
@@ -647,8 +654,18 @@ func runGeneratedGoAnalyzerWithPerturbation(
 	perturbation generatedAnalyzerPerturbation,
 ) (generatedAnalyzerResult, error) {
 	t.Helper()
+	return runGeneratedGoAnalyzerWithPerturbationErr(source, maxStates, perturbation)
+}
 
-	pass, _ := buildTypedPassFromSource(t, source)
+func runGeneratedGoAnalyzerWithPerturbationErr(
+	source string,
+	maxStates int,
+	perturbation generatedAnalyzerPerturbation,
+) (generatedAnalyzerResult, error) {
+	pass, _, err := buildTypedPassFromSourceErr(source)
+	if err != nil {
+		return generatedAnalyzerResult{}, err
+	}
 	trace := generatedExecutionTrace{}
 	pipeline := generatedAnalyzerPipelineTrace{}
 	pipeline.add(generatedPipelineParsing, generatedPipelineTyping)
@@ -669,8 +686,12 @@ func runGeneratedGoAnalyzerWithPerturbation(
 		}
 		return result
 	}
-	setFlag(t, harness.Analyzer, "check-cast-validation", "true")
-	setFlag(t, harness.Analyzer, "cfg-max-states", strconv.Itoa(maxStates))
+	if err := harness.Analyzer.Flags.Set("check-cast-validation", "true"); err != nil {
+		return generatedAnalyzerResult{}, fmt.Errorf("set check-cast-validation flag: %w", err)
+	}
+	if err := harness.Analyzer.Flags.Set("cfg-max-states", strconv.Itoa(maxStates)); err != nil {
+		return generatedAnalyzerResult{}, fmt.Errorf("set cfg-max-states flag: %w", err)
+	}
 	diagnostics := make([]analysis.Diagnostic, 0)
 	pass.Analyzer = harness.Analyzer
 	pass.ResultOf = map[*analysis.Analyzer]any{inspect.Analyzer: inspector.New(pass.Files)}

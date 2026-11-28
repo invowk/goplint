@@ -72,12 +72,13 @@ type cfgProtocolRefinementResult struct {
 }
 
 type cfgFeasibilityQuery struct {
-	Pass     *analysis.Pass
-	CFG      *gocfg.CFG
-	Witness  cfgWitnessRecord
-	Timeout  time.Duration
-	Position token.Pos
-	Deadline cfgFeasibilityDeadline
+	Pass      *analysis.Pass
+	SSAResult *ssaResult
+	CFG       *gocfg.CFG
+	Witness   cfgWitnessRecord
+	Timeout   time.Duration
+	Position  token.Pos
+	Deadline  cfgFeasibilityDeadline
 }
 
 // protocolAnalysisControl is the request-scoped cooperative cancellation
