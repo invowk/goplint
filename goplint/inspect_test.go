@@ -84,6 +84,11 @@ func (Bad2) String(x int) string { return "" }
 func (Bad2) Error() (string, error) { return "", nil }
 func (Bad2) MarshalText() []byte { return nil }
 func (Bad2) MarshalTextWrongErr() ([]byte, string) { return nil, "" }
+
+type Bad3 struct{}
+func (Bad3) Write(p ...byte) (int, error) { return 0, nil }
+func (Bad3) Set(s ...string) error { return nil }
+func (Bad3) UnmarshalJSON(p ...byte) error { return nil }
 `
 
 	checkDecls := func(t *testing.T, code string) (*analysis.Pass, map[string]*ast.FuncDecl) {
@@ -151,6 +156,9 @@ func (Bad2) MarshalTextWrongErr() ([]byte, string) { return nil, "" }
 		{name: "Bad2.String(x int) string", pass: pass2, fn: decls2["Bad2.String"], want: false},
 		{name: "Bad2.Error() (string, error)", pass: pass2, fn: decls2["Bad2.Error"], want: false},
 		{name: "Bad2.MarshalText() []byte", pass: pass2, fn: decls2["Bad2.MarshalText"], want: false},
+		{name: "Bad3.Write(p ...byte) variadic", pass: pass2, fn: decls2["Bad3.Write"], want: false},
+		{name: "Bad3.Set(s ...string) variadic", pass: pass2, fn: decls2["Bad3.Set"], want: false},
+		{name: "Bad3.UnmarshalJSON(p ...byte) variadic", pass: pass2, fn: decls2["Bad3.UnmarshalJSON"], want: false},
 		{name: "nil pass", pass: nil, fn: decls1["T.String"], want: false},
 		{name: "nil FuncDecl", pass: pass1, fn: nil, want: false},
 	}

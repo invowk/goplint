@@ -9,8 +9,8 @@ of `goplint`'s test suite and verification gates.
 `bench/thresholds.toml` (workstation class) or
 `bench/thresholds.github-ubuntu-x64-4cpu.toml` (hosted CI class). Each run checks:
 
-- Algorithm microbenchmarks (`BenchmarkCFGCastValidationChain`,
-  `BenchmarkRecursiveInterprocTabulation`, etc.) for wall time, allocations,
+- Algorithm microbenchmarks (`BenchmarkProtocolCanonicalSolver`,
+  `BenchmarkProtocolRecursiveTabulation`, etc.) for wall time, allocations,
   and bytes allocated per op;
 - Generated-Go end-to-end oracle throughput;
 - Repository full scan duration and peak RSS under `goplint -check-all`.

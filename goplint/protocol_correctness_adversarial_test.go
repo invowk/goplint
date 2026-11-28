@@ -470,4 +470,106 @@ func shortCircuitValidateRightOperandNotSilentlySafe(raw string, ready bool) err
 		assertNoRegressionCategory(t, diags, CategoryUseBeforeValidateSameBlock)
 		assertNoRegressionCategory(t, diags, CategoryUseBeforeValidateCrossBlock)
 	})
+
+	t.Run("short-circuit RHS call bypass soundness", func(t *testing.T) {
+		t.Parallel()
+
+		const src = `package scpkg
+
+import "os"
+
+type CommandName string
+
+func (c CommandName) Validate() error {
+	if c == "" {
+		return os.ErrInvalid
+	}
+	return nil
+}
+
+func ready() bool { return true }
+func readyB() bool { return true }
+
+func fatalHelper() bool {
+	os.Exit(1)
+	return true
+}
+
+func validateHelper(c *CommandName) bool {
+	return c.Validate() == nil
+}
+
+//plint:ignore -- raw test input
+func shortCircuitTwoCallFatalRHS(raw string) CommandName {
+	x := CommandName(raw) // want "has inconclusive Validate\\(\\) path analysis"
+	if ready() && fatalHelper() {
+		return ""
+	}
+	return x
+}
+
+//plint:ignore -- raw test input
+func shortCircuitOneCallFatalRHS(raw string, cond bool) CommandName {
+	x := CommandName(raw) // want "has inconclusive Validate\\(\\) path analysis"
+	if cond && fatalHelper() {
+		return ""
+	}
+	return x
+}
+
+//plint:ignore -- raw test input
+func shortCircuitValidatingHelperRHS(raw string) CommandName {
+	x := CommandName(raw) // want "has inconclusive Validate\\(\\) path analysis"
+	if ready() && validateHelper(&x) {
+		return x
+	}
+	return x
+}
+
+//plint:ignore -- raw test input
+func shortCircuitMethodValueValidateRHS(raw string) CommandName {
+	x := CommandName(raw) // want "has inconclusive Validate\\(\\) path analysis"
+	vf := x.Validate
+	if ready() && (vf() == nil) {
+		return x
+	}
+	return x
+}
+
+//plint:ignore -- raw test input
+func shortCircuitAssignValidatingHelperRHS(raw string) CommandName {
+	x := CommandName(raw) // want "type conversion to CommandName from non-constant"
+	ok := ready() && validateHelper(&x)
+	_ = ok
+	return x
+}
+
+//plint:ignore -- raw test input
+func shortCircuitAssignMethodValueValidateRHS(raw string) CommandName {
+	x := CommandName(raw) // want "type conversion to CommandName from non-constant"
+	vf := x.Validate
+	ok := ready() && (vf() == nil)
+	_ = ok
+	return x
+}
+
+//plint:ignore -- raw test input
+func shortCircuitValidatedBeforeSafe(raw string) (CommandName, error) {
+	x := CommandName(raw)
+	if err := x.Validate(); err != nil {
+		return "", err
+	}
+	if ready() && readyB() {
+		return x, nil
+	}
+	return x, nil
+}
+`
+		diags := runRegressionAnalyzer(t, map[string]string{"scpkg/sc.go": src}, map[string]string{
+			"check-cast-validation":     "true",
+			"check-use-before-validate": "true",
+		}, "scpkg")
+		assertHasCategory(t, diags, CategoryUnvalidatedCast, 2)
+		assertHasCategory(t, diags, CategoryUnvalidatedCastInconclusive, 4)
+	})
 }

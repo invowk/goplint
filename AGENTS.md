@@ -147,7 +147,7 @@ The `--check-all` flag enables `--check-validate`, `--check-stringer`, `--check-
 │   └── testdata/src/               # analysistest fixture packages
 ```
 
-**Separate Go module**: `` has its own `go.mod` to avoid adding `golang.org/x/tools` and `github.com/BurntSushi/toml` to the main project's dependencies.
+**Separate Go module**: `goplint` has its own `go.mod` to avoid adding `golang.org/x/tools` and `github.com/BurntSushi/toml` to the main project's dependencies.
 
 ## What Gets Flagged
 
@@ -363,7 +363,7 @@ Supplementary analysis modes complement the primary primitive detection (run `./
 
 ### `--check-all`
 
-Enables all DDD compliance checks (`--check-validate`, `--check-stringer`, `--check-constructors`, `--check-constructor-sig`, `--check-func-options`, `--check-immutability`, `--check-struct-validate`, `--check-cast-validation`, `--check-validate-usage`, `--check-constructor-error-usage`, `--check-constructor-validates`, `--check-validate-delegation`, `--check-nonzero`, `--check-use-before-validate`, `--check-constructor-return-error`, `--check-redundant-conversion`, `--check-boundary-request-validation`, `--check-cross-platform-paths`, `--check-pathmatrix-divergent`, `--check-command-waitdelay`, `--check-cue-fed-path-native-clean`, `--check-path-boundary-prefix`, `--check-volume-mount-host-toslash`, `--check-cobra-command-context`) in a single invocation. This is the recommended flag for comprehensive DDD compliance checks. Deliberately excludes `--audit-exceptions` and `--audit-review-dates` (config maintenance tools enforced by `make check-goplint-exceptions`), `--check-enum-sync` (requires per-type opt-in directive and CUE schema files), and `--suggest-validate-all` (advisory mode).
+Enables all DDD compliance checks (`--check-validate`, `--check-stringer`, `--check-constructors`, `--check-constructor-sig`, `--check-func-options`, `--check-immutability`, `--check-struct-validate`, `--check-cast-validation`, `--check-validate-usage`, `--check-constructor-error-usage`, `--check-constructor-validates`, `--check-validate-delegation`, `--check-nonzero`, `--check-use-before-validate`, `--check-constructor-return-error`, `--check-redundant-conversion`, `--check-boundary-request-validation`, `--check-cross-platform-paths`, `--check-pathmatrix-divergent`, `--check-test-home-env`, `--check-command-waitdelay`, `--check-cue-fed-path-native-clean`, `--check-path-boundary-prefix`, `--check-volume-mount-host-toslash`, `--check-cobra-command-context`, `--check-path-domain-native-filepath`) in a single invocation. This is the recommended flag for comprehensive DDD compliance checks. Deliberately excludes `--audit-exceptions` and `--audit-review-dates` (config maintenance tools enforced by `make check-goplint-exceptions`), `--check-enum-sync` (requires per-type opt-in directive and CUE schema files), and `--suggest-validate-all` (advisory mode).
 
 ### `--audit-exceptions`
 
@@ -810,7 +810,7 @@ and [`docs/goplint/evidence-index.md`](docs/goplint/evidence-index.md).
 ## Test Architecture
 
 - **Unit tests** (`config_test.go`, `typecheck_test.go`, `inspect_test.go`): White-box (same package), test all helper functions in isolation
-- **E2E analysistest** (`analyzer_test.go`): Runs analyzer against 10 fixture packages in `testdata/src/`
+- **E2E analysistest** (`analyzer_test.go`): Runs analyzer against fixture packages in `testdata/src/`
 - **Integration tests** (`integration_test.go`): Exercises full pipeline with TOML config loaded and supplementary modes. Tests run in parallel using per-test analyzer harnesses plus a bounded `analysistest` limiter. Covers:
   - `TestAnalyzerWithConfig` — TOML exception patterns
   - `TestAnalyzerWithRealExceptionsToml` — real `exceptions.toml` parse validation

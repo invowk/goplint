@@ -34,14 +34,15 @@ func (id protocolCallSiteID) Key() string {
 }
 
 type protocolCallEvent struct {
-	ID          protocolCallSiteID
-	Call        *ast.CallExpr
-	Instruction ssa.CallInstruction
-	Caller      *ssa.Function
-	Callee      *ssa.Function
-	Phase       protocolCallEventPhase
-	Mapped      bool
-	Builtin     string
+	ID                      protocolCallSiteID
+	Call                    *ast.CallExpr
+	Instruction             ssa.CallInstruction
+	Caller                  *ssa.Function
+	Callee                  *ssa.Function
+	Phase                   protocolCallEventPhase
+	Mapped                  bool
+	Builtin                 string
+	ShortCircuitConditional bool
 }
 
 type protocolCallEventIndex struct {
@@ -231,6 +232,7 @@ func (index protocolCallEventIndex) eventsForProcedureNode(
 	}
 
 	result := make([]protocolCallEvent, 0, len(relevantCalls))
+	shortCircuitRHSCalls := collectShortCircuitRHSCalls(node)
 	blockIndex := -1
 	multiBlockSplit := false
 	for _, call := range relevantCalls {
@@ -258,6 +260,7 @@ func (index protocolCallEventIndex) eventsForProcedureNode(
 		if event.Builtin == "" {
 			event.Builtin = protocolASTBuiltinName(pass, call)
 		}
+		event.ShortCircuitConditional = shortCircuitRHSCalls[call]
 		result = append(result, event)
 	}
 	if multiBlockSplit {
@@ -360,6 +363,31 @@ func nodeContainsShortCircuitBinaryExpr(node ast.Node) bool {
 		return true
 	})
 	return found
+}
+
+func collectShortCircuitRHSCalls(node ast.Node) map[*ast.CallExpr]bool {
+	if node == nil {
+		return nil
+	}
+	var rhsCalls map[*ast.CallExpr]bool
+	ast.Inspect(node, func(n ast.Node) bool {
+		bin, ok := n.(*ast.BinaryExpr)
+		if !ok || (bin.Op != token.LAND && bin.Op != token.LOR) {
+			return true
+		}
+		ast.Inspect(bin.Y, func(inner ast.Node) bool {
+			call, ok := inner.(*ast.CallExpr)
+			if ok {
+				if rhsCalls == nil {
+					rhsCalls = make(map[*ast.CallExpr]bool)
+				}
+				rhsCalls[call] = true
+			}
+			return true
+		})
+		return true
+	})
+	return rhsCalls
 }
 
 func eventIsValidateMethodCall(pass *analysis.Pass, event protocolCallEvent) bool {

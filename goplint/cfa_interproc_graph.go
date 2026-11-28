@@ -433,6 +433,28 @@ func appendInterprocProcedureGraph(
 					procNoReturnCalls,
 					predicateValues,
 				)
+				if event.ShortCircuitConditional {
+					joinNode := interprocNodeID{
+						FuncKey:     funcKey,
+						BlockIndex:  block.Index,
+						NodeIndex:   idx,
+						CallOrdinal: ordinal + 1,
+						Kind:        interprocNodeKindCFG,
+					}
+					var joinAST ast.Node
+					if _, isRet := node.(*ast.ReturnStmt); isRet {
+						joinAST = node
+					}
+					graph.addNode(joinNode, joinAST)
+					// Bypass edge represents short-circuit skip of this RHS call.
+					graph.addEdge(interprocEdge{From: continuationNode, To: joinNode, Kind: interprocEdgeIntra})
+					if returns {
+						graph.addEdge(interprocEdge{From: retNode, To: joinNode, Kind: interprocEdgeIntra})
+					}
+					continuationNode = joinNode
+					canContinue = true
+					continue
+				}
 				if !returns {
 					canContinue = false
 					break
@@ -748,6 +770,13 @@ func interprocFunctionCFGExits(
 			nonReturning := false
 			events := callEvents.eventsForProcedureNode(pass, funcKey, caller, block.Nodes[lastIndex])
 			for ordinal, event := range events {
+				if event.ShortCircuitConditional {
+					// Short-circuit bypass path can still exit this leaf block even if
+					// a conditional RHS call does not return.
+					kind = interprocNodeKindCFG
+					callOrdinal = ordinal + 1
+					continue
+				}
 				if event.Phase == protocolCallEventSync && !callMayReturn(pass, event.Call, noReturnCalls) {
 					if event.Builtin == "panic" && noReturnCalls.hasDeferredRecover {
 						kind = interprocNodeKindCall

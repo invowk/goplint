@@ -292,7 +292,7 @@ func categoryIDSet(_ string, cat BaselineCategory) map[string]bool {
 func normalizeBaselineFindings(_ string, in []BaselineFinding) []BaselineFinding {
 	out := make([]BaselineFinding, 0, len(in))
 	for _, entry := range in {
-		if entry.Message == "" || entry.ID == "" {
+		if strings.TrimSpace(entry.Message) == "" || strings.TrimSpace(entry.ID) == "" {
 			continue
 		}
 		out = append(out, entry)

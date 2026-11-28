@@ -71,7 +71,7 @@ func matchesInterfaceContractSignature(name string, sig *types.Signature) bool {
 }
 
 func signatureMatches(sig *types.Signature, params []typeMatcher, results []typeMatcher) bool {
-	if sig == nil {
+	if sig == nil || sig.Variadic() {
 		return false
 	}
 	if !tupleMatches(sig.Params(), params) {

@@ -3,6 +3,7 @@
 package goplint
 
 import (
+	"go/ast"
 	"sort"
 
 	"golang.org/x/tools/go/analysis"
@@ -146,6 +147,27 @@ func buildInterprocSupergraphFromBlocksCanonical(
 						From: callNode, To: returnNode, Kind: interprocEdgeCallToReturn,
 						CallSite: callNode.Key(), Reason: reason,
 					})
+				}
+				if event.ShortCircuitConditional {
+					joinNode := interprocNodeID{
+						FuncKey:     funcKey,
+						BlockIndex:  block.Index,
+						NodeIndex:   nodeIndex,
+						CallOrdinal: ordinal + 1,
+						Kind:        interprocNodeKindCFG,
+					}
+					var joinAST ast.Node
+					if _, isRet := node.(*ast.ReturnStmt); isRet {
+						joinAST = node
+					}
+					graph.addNode(joinNode, joinAST)
+					graph.addEdge(interprocEdge{From: continuationNode, To: joinNode, Kind: interprocEdgeIntra})
+					if canContinue {
+						graph.addEdge(interprocEdge{From: returnNode, To: joinNode, Kind: interprocEdgeIntra})
+					}
+					continuationNode = joinNode
+					canContinue = true
+					continue
 				}
 				if !canContinue {
 					break
