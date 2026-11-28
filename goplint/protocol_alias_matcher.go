@@ -12,11 +12,6 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// maxAliasSetSize caps the alias set to avoid unbounded growth in functions
-// with many copy assignments. Beyond this limit the set is conservatively
-// cleared (no aliases recognized).
-const maxAliasSetSize = 32
-
 type ssaFlowAliasMatcher struct {
 	pass                   *analysis.Pass
 	analysis               *protocolAliasAnalysis
@@ -255,9 +250,10 @@ func (m *ssaFlowAliasMatcher) resolutionAt(
 			return protocolAliasAmbiguous
 		}
 	}
-	if loaded, ok := candidateValue.(*ssa.UnOp); ok && loaded.Op == token.MUL &&
-		m.analysis.interner.internValue(loaded.X) == origin {
-		return protocolAliasMust
+	if loaded, ok := candidateValue.(*ssa.UnOp); ok && loaded.Op == token.MUL {
+		if id, found := m.analysis.interner.lookupValue(loaded.X); found && id == origin {
+			return protocolAliasMust
+		}
 	}
 	if m.closureValues[candidateValue] {
 		return protocolAliasMust
@@ -270,8 +266,10 @@ func (m *ssaFlowAliasMatcher) resolutionAt(
 			return protocolAliasMust
 		}
 	}
-	if m.originIdentity != 0 && m.analysis.interner.internValue(candidateValue) == origin {
-		return protocolAliasMust
+	if m.originIdentity != 0 {
+		if id, found := m.analysis.interner.lookupValue(candidateValue); found && id == origin {
+			return protocolAliasMust
+		}
 	}
 	candidate, candidateResolution := m.analysis.resolveBefore(instruction, candidateValue)
 	if loaded, ok := candidateValue.(*ssa.UnOp); ok && loaded.Op == token.MUL {
@@ -299,9 +297,11 @@ func (m *ssaFlowAliasMatcher) resolutionAt(
 		return protocolAliasUnknown
 	}
 	if snapshot, ok := m.analysis.before[instruction]; ok {
-		possibleObjects := snapshot.possibleObjects(m.analysis.interner.internValue(candidateValue))
-		if len(possibleObjects) > 0 && !slices.Contains(possibleObjects, origin) {
-			return protocolAliasUnknown
+		if candID, found := m.analysis.interner.lookupValue(candidateValue); found {
+			possibleObjects := snapshot.possibleObjects(candID)
+			if len(possibleObjects) > 0 && !slices.Contains(possibleObjects, origin) {
+				return protocolAliasUnknown
+			}
 		}
 	}
 	if m.candidateLoadProvenDisjoint(instruction, candidateValue, origin) {
@@ -377,9 +377,12 @@ func (m *ssaFlowAliasMatcher) candidateLoadProvenDisjoint(
 		return false
 	}
 	interner := m.analysis.interner
-	candidateAddress := interner.internValue(load.X)
-	possibleObjects := snapshot.possibleMemoryObjects(candidateAddress)
-	if len(possibleObjects) > 0 && !slices.Contains(possibleObjects, origin) {
+	candidateAddress, found := interner.lookupValue(load.X)
+	if !found {
+		return false
+	}
+	possibleObjects, bounded, _ := snapshot.memoryState(candidateAddress)
+	if bounded && len(possibleObjects) > 0 && !slices.Contains(possibleObjects, origin) {
 		return true
 	}
 	if len(m.castStoreAddresses) == 0 {
@@ -391,7 +394,11 @@ func (m *ssaFlowAliasMatcher) candidateLoadProvenDisjoint(
 		return false
 	}
 	for _, address := range m.castStoreAddresses {
-		storageCell, storageResolution := snapshot.resolve(interner.internValue(address))
+		addrID, foundAddr := interner.lookupValue(address)
+		if !foundAddr {
+			return false
+		}
+		storageCell, storageResolution := snapshot.resolve(addrID)
 		if storageResolution != protocolAliasMust || storageCell == candidateCell {
 			return false
 		}
@@ -425,121 +432,8 @@ func (m *ssaFlowAliasMatcher) debugRefForExpr(pass *analysis.Pass, expr ast.Expr
 	return debugRef
 }
 
-// enrichTargetWithSSAAlias returns a copy of target with an SSA-derived
-// alias set attached. If SSA information is unavailable or the cast
-// expression cannot be resolved, the original target is returned unchanged.
-func enrichTargetWithSSAAlias(
-	pass *analysis.Pass,
-	ssaFn *ssa.Function,
-	ac cfaAssignedCast,
-) castTarget {
-	if ssaFn == nil {
-		return ac.target
-	}
-	aliases := computeMustAliasKeys(pass, ssaFn, ac.pos)
-	if len(aliases) == 0 {
-		return ac.target
-	}
-	// Remove the primary target key from aliases — it is already matched
-	// by the targetKey comparison in matchesExpr.
-	delete(aliases, ac.target.targetKey)
-	if len(aliases) == 0 {
-		return ac.target
-	}
-	enriched := ac.target
-	enriched.aliasKeys = aliases
-	return enriched
-}
-
-// computeMustAliasKeys finds all source-level variables that provably hold
-// the same SSA value as the cast expression result — and are never
-// reassigned to a different value in the function.
-//
-// The algorithm uses DebugRef instructions emitted in GlobalDebug mode:
-//
-//  1. Find the SSA Convert/ChangeType instruction matching the cast position.
-//  2. Collect all DebugRef instructions where X == castValue.
-//  3. Exclude any object that has another DebugRef with a different X
-//     (indicating reassignment).
-func computeMustAliasKeys(
-	pass *analysis.Pass,
-	ssaFn *ssa.Function,
-	castNode ast.Node,
-) ssaAliasSet {
-	castValue := findSSACastValue(ssaFn, castNode)
-	if castValue == nil {
-		return nil
-	}
-
-	// Phase 1: collect all DebugRef instructions in the function.
-	// Build two maps:
-	//   objToValues: object → set of distinct SSA values assigned via DebugRef
-	//   castAliasObjs: objects whose DebugRef X matches the cast value
-	type objInfo struct {
-		key         string
-		valueCount  int
-		aliasesCast bool
-	}
-	objMap := make(map[types.Object]*objInfo)
-
-	for _, block := range ssaFn.Blocks {
-		for _, instr := range block.Instrs {
-			dbg, ok := instr.(*ssa.DebugRef)
-			if !ok || dbg.IsAddr {
-				continue
-			}
-			obj := dbg.Object()
-			if obj == nil {
-				continue
-			}
-			info, exists := objMap[obj]
-			if !exists {
-				info = &objInfo{key: objectKeyAt(pass, obj)}
-				objMap[obj] = info
-			}
-			if dbg.X == castValue {
-				info.aliasesCast = true
-			} else {
-				info.valueCount++
-			}
-		}
-	}
-
-	// Phase 2: build the alias set from objects that alias the cast value
-	// AND were never assigned a different value.
-	result := make(ssaAliasSet)
-	for _, info := range objMap {
-		if !info.aliasesCast {
-			continue
-		}
-		// Exclude objects with any DebugRef pointing to a different value.
-		// This conservatively handles reassignment: y := x; y = other
-		// produces two DebugRefs for y (one with castValue, one without),
-		// so y is excluded from the alias set.
-		if info.valueCount > 0 {
-			continue
-		}
-		if info.key == "" {
-			continue
-		}
-		result[info.key] = true
-		if len(result) > maxAliasSetSize {
-			return nil
-		}
-	}
-
-	return result
-}
-
-// findSSACastValue locates the SSA value produced by a type conversion
-// at the given AST node position. SSA and AST use different position
-// anchors for type conversions: AST CallExpr.Pos() is the type name
-// start, while SSA ChangeType/Convert.Pos() usually points at the Lparen.
-//
-// We deliberately prefer the earliest conversion instruction in the node span.
-// Nested helper calls inside the cast argument (for example,
-// T(strings.TrimSpace(raw))) also produce in-range SSA values, but they are not
-// the cast result and must not drive alias inference.
+// findSSACastValue locates the *ssa.ChangeType or *ssa.Convert instruction
+// at the given AST node position.
 func findSSACastValue(ssaFn *ssa.Function, castNode ast.Node) ssa.Value {
 	if ssaFn == nil || castNode == nil {
 		return nil

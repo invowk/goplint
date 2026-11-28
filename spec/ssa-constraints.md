@@ -16,7 +16,7 @@ support `<`, `<=`, `>`, and `>=`. Supported constants are:
 
 The procedure normalizes parentheses, logical negation, short-circuit conjunction, and short-circuit disjunction into deterministic disjunctive normal form. CFG successor polarity determines whether each branch condition or its negation constrains the witness. Normalization is bounded to 256 alternatives.
 
-Subjects are keyed by their SSA function, concrete SSA value kind, SSA name, and source position. Reassigning a source variable therefore creates a distinct constraint subject and cannot introduce a false contradiction between different value versions.
+Subjects are keyed by their SSA function, concrete SSA value kind, and unique SSA value name. Reassigning a source variable therefore creates a distinct constraint subject and cannot introduce a false contradiction between different value versions.
 
 ## Unsupported predicates
 

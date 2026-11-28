@@ -245,6 +245,15 @@ func buildInterprocSupergraphForFunc(
 	if pass == nil || fnDecl == nil || fnDecl.Body == nil {
 		return newInterprocSupergraph()
 	}
+	canCache := ssaResult != nil && ssaResult.availability().ready() && ssaResult.matchesPass(pass)
+	if canCache {
+		ssaResult.supergraphMu.RLock()
+		cached, ok := ssaResult.supergraphByDecl[fnDecl]
+		ssaResult.supergraphMu.RUnlock()
+		if ok {
+			return cached
+		}
+	}
 	procedureIndex := buildProtocolProcedureIndex(pass, ssaResult)
 	procedure, ok := procedureIndex.byDecl[fnDecl]
 	if !ok {
@@ -255,6 +264,18 @@ func buildInterprocSupergraphForFunc(
 		}
 	}
 	graph, _, _ := buildInterprocSupergraphForProcedure(pass, procedure, ssaResult)
+	if canCache {
+		ssaResult.supergraphMu.Lock()
+		if ssaResult.supergraphByDecl == nil {
+			ssaResult.supergraphByDecl = make(map[*ast.FuncDecl]interprocSupergraph)
+		}
+		if existing, exists := ssaResult.supergraphByDecl[fnDecl]; exists {
+			ssaResult.supergraphMu.Unlock()
+			return existing
+		}
+		ssaResult.supergraphByDecl[fnDecl] = graph
+		ssaResult.supergraphMu.Unlock()
+	}
 	return graph
 }
 
@@ -386,17 +407,55 @@ func appendInterprocProcedureGraph(
 	summary.entry = entry
 	summary.exits = exits
 
-	for _, block := range cfg.Blocks {
+	appendInterprocCFGBlocks(
+		pass,
+		funcKey,
+		cfg.Blocks,
+		blockEntryNode,
+		predicateValues,
+		graph,
+		func(node ast.Node) []protocolCallEvent {
+			return graph.callEventIndex.eventsForProcedureNode(pass, funcKey, procedure.Function, node)
+		},
+		func(callNode, returnNode interprocNodeID, event protocolCallEvent) bool {
+			return appendInterprocCallEvent(
+				pass,
+				event,
+				callNode,
+				returnNode,
+				graph,
+				cache,
+				mayReturn,
+				procNoReturnCalls,
+				predicateValues,
+			)
+		},
+	)
+	summary.built = true
+	return *summary, true
+}
+
+func appendInterprocCFGBlocks(
+	pass *analysis.Pass,
+	funcKey string,
+	blocks []*gocfg.Block,
+	blockEntryNode map[int32]interprocNodeID,
+	predicateValues cfgSSAValueIndex,
+	graph *interprocSupergraph,
+	eventsForNode func(ast.Node) []protocolCallEvent,
+	resolveCallEvent func(callNode, returnNode interprocNodeID, event protocolCallEvent) bool,
+) {
+	for _, block := range blocks {
 		if block == nil || len(block.Nodes) == 0 {
 			continue
 		}
 		continuationNode := interprocNodeID{}
 		canContinue := false
-		for idx, node := range block.Nodes {
+		for nodeIndex, node := range block.Nodes {
 			nodeID := interprocNodeID{
 				FuncKey:    funcKey,
 				BlockIndex: block.Index,
-				NodeIndex:  idx,
+				NodeIndex:  nodeIndex,
 				Kind:       interprocNodeKindCFG,
 			}
 			graph.addNode(nodeID, node)
@@ -406,38 +465,27 @@ func appendInterprocProcedureGraph(
 			continuationNode = nodeID
 			canContinue = true
 
-			events := graph.callEventIndex.eventsForProcedureNode(pass, funcKey, procedure.Function, node)
-			for ordinal, event := range events {
+			for ordinal, event := range eventsForNode(node) {
 				callNode := interprocNodeID{
 					FuncKey:     funcKey,
 					BlockIndex:  block.Index,
-					NodeIndex:   idx,
+					NodeIndex:   nodeIndex,
 					CallOrdinal: ordinal,
 					Kind:        interprocNodeKindCall,
 				}
-				retNode := callNode
-				retNode.Kind = interprocNodeKindReturn
+				returnNode := callNode
+				returnNode.Kind = interprocNodeKindReturn
 				graph.addCallNode(callNode, event)
-				graph.addCallNode(retNode, event)
-				graph.addNode(retNode, node)
+				graph.addCallNode(returnNode, event)
+				graph.addNode(returnNode, node)
 				graph.addEdge(interprocEdge{From: continuationNode, To: callNode, Kind: interprocEdgeIntra})
 
-				returns := appendInterprocCallEvent(
-					pass,
-					event,
-					callNode,
-					retNode,
-					graph,
-					cache,
-					mayReturn,
-					procNoReturnCalls,
-					predicateValues,
-				)
+				returns := resolveCallEvent(callNode, returnNode, event)
 				if event.ShortCircuitConditional {
 					joinNode := interprocNodeID{
 						FuncKey:     funcKey,
 						BlockIndex:  block.Index,
-						NodeIndex:   idx,
+						NodeIndex:   nodeIndex,
 						CallOrdinal: ordinal + 1,
 						Kind:        interprocNodeKindCFG,
 					}
@@ -449,7 +497,7 @@ func appendInterprocProcedureGraph(
 					// Bypass edge represents short-circuit skip of this RHS call.
 					graph.addEdge(interprocEdge{From: continuationNode, To: joinNode, Kind: interprocEdgeIntra})
 					if returns {
-						graph.addEdge(interprocEdge{From: retNode, To: joinNode, Kind: interprocEdgeIntra})
+						graph.addEdge(interprocEdge{From: returnNode, To: joinNode, Kind: interprocEdgeIntra})
 					}
 					continuationNode = joinNode
 					canContinue = true
@@ -459,7 +507,7 @@ func appendInterprocProcedureGraph(
 					canContinue = false
 					break
 				}
-				continuationNode = retNode
+				continuationNode = returnNode
 			}
 			if !canContinue {
 				break
@@ -489,8 +537,6 @@ func appendInterprocProcedureGraph(
 			graph.functionExitNodes[continuationNode.Key()] = true
 		}
 	}
-	summary.built = true
-	return *summary, true
 }
 
 func appendInterprocCallEvent(

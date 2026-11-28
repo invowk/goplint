@@ -381,12 +381,16 @@ func buildConstructorSSAIdentityModel(
 		return constructorSSAIdentityModel{}, ssaAvailability{Status: ssaAvailabilityUnsupportedInstruction}
 	}
 
-	interner := newProtocolIdentityInterner()
+	aliases := cachedProtocolAliases(ssaRes, function)
+	if aliases == nil || aliases.interner == nil {
+		return constructorSSAIdentityModel{}, ssaAvailability{Status: ssaAvailabilityUnsupportedInstruction}
+	}
+	interner := aliases.interner
 	model := constructorSSAIdentityModel{
 		pass:              pass,
 		function:          function,
 		interner:          interner,
-		aliases:           analyzeProtocolAliases(function, interner),
+		aliases:           aliases,
 		returnsByPosition: make(map[token.Pos][]constructorSSAReturnObligation),
 		returnErrors:      make(map[token.Pos]protocolErrorResult),
 		uncertainReturns:  make(map[token.Pos]protocolAliasResolution),
@@ -414,13 +418,17 @@ func buildConstructorSSAIdentityModel(
 				// SSA does not emit an instruction for immutable constants, so the
 				// alias dataflow has no binding to resolve. The constant value itself
 				// is nevertheless an exact identity for value-return obligations.
-				identity = interner.internValue(constant)
-				aliasResolution = protocolAliasMust
+				if id, ok := interner.lookupValue(constant); ok {
+					identity = id
+					aliasResolution = protocolAliasMust
+				}
 			}
 			if loaded, ok := value.(*ssa.UnOp); ok && loaded.Op == token.MUL {
 				if !ssaValueHasPointerType(value) {
-					identity = interner.internValue(loaded.X)
-					aliasResolution = protocolAliasMust
+					if id, ok := interner.lookupValue(loaded.X); ok {
+						identity = id
+						aliasResolution = protocolAliasMust
+					}
 				} else if pointee, resolution := model.aliases.resolvePointeeBefore(returned, loaded.X); resolution != protocolAliasUnknown {
 					identity, aliasResolution = pointee, resolution
 				}
@@ -461,7 +469,8 @@ func (model constructorSSAIdentityModel) targetForObject(objectKey string) (cast
 	if objectKey == "" || model.function == nil || model.aliases == nil {
 		return castTarget{}, false
 	}
-	for _, obligations := range model.returnsByPosition {
+	for _, position := range slices.Sorted(maps.Keys(model.returnsByPosition)) {
+		obligations := model.returnsByPosition[position]
 		for _, obligation := range obligations {
 			if obligation.ObjectKey != objectKey || obligation.Identity == 0 {
 				continue
@@ -507,7 +516,8 @@ func (model constructorSSAIdentityModel) returnErrorResult(position token.Pos) p
 func (model constructorSSAIdentityModel) delegatedCallForObject(
 	objectKey string,
 ) (ssa.CallInstruction, int, bool) {
-	for _, obligations := range model.returnsByPosition {
+	for _, position := range slices.Sorted(maps.Keys(model.returnsByPosition)) {
+		obligations := model.returnsByPosition[position]
 		for _, obligation := range obligations {
 			if obligation.ObjectKey != objectKey || obligation.Value == nil {
 				continue
@@ -526,7 +536,8 @@ func (model constructorSSAIdentityModel) delegatedCallForObject(
 
 func (model constructorSSAIdentityModel) returnObjectKeys() []string {
 	unique := make(map[string]struct{})
-	for _, obligations := range model.returnsByPosition {
+	for _, position := range slices.Sorted(maps.Keys(model.returnsByPosition)) {
+		obligations := model.returnsByPosition[position]
 		for _, obligation := range obligations {
 			if obligation.ObjectKey != "" {
 				unique[obligation.ObjectKey] = struct{}{}

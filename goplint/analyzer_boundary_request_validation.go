@@ -182,9 +182,14 @@ func enrichBoundaryRequestParamWithSSA(
 		return ssaAvailability{Status: ssaAvailabilityMissingFunction}
 	}
 	ssaParameter := resolution.Function.Params[ssaIndex+parameterIndex]
-	interner := newProtocolIdentityInterner()
-	origin := interner.internValue(ssaParameter)
-	analysis := analyzeProtocolAliases(resolution.Function, interner)
+	analysis := cachedProtocolAliases(ssaRes, resolution.Function)
+	if analysis == nil || analysis.interner == nil {
+		return ssaAvailability{Status: ssaAvailabilityMissingFunction}
+	}
+	origin, found := analysis.interner.lookupValue(ssaParameter)
+	if !found || origin == 0 {
+		return ssaAvailability{Status: ssaAvailabilityMissingFunction}
+	}
 	param.target.flowAliases = newSSAFlowAliasMatcherForIdentity(
 		pass,
 		resolution.Function,

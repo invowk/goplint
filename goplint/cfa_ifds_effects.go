@@ -691,8 +691,11 @@ func isKnownReadOnlyStdlibCall(pass *analysis.Pass, call *ast.CallExpr) bool {
 	if !ok || fn.Pkg() == nil || fn.Signature().Recv() != nil {
 		return false
 	}
-	name := fn.Name()
-	switch fn.Pkg().Path() {
+	return isKnownReadOnlyStdlibFunc(fn.Pkg().Path(), fn.Name())
+}
+
+func isKnownReadOnlyStdlibFunc(pkgPath, name string) bool {
+	switch pkgPath {
 	case "fmt":
 		switch name {
 		case "Sprint", "Sprintf", "Sprintln", "Errorf", "Print", "Printf", "Println", "FormatString":

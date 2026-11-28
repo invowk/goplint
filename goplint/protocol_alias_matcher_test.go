@@ -55,78 +55,71 @@ func TestSSABuilderProducesDebugRefs(t *testing.T) {
 	analysistest.Run(t, testdata, probeAnalyzer, "cfa_ssa_alias_probe")
 }
 
-// TestComputeMustAliasKeys_CopyAlias verifies that y := x produces an
-// alias set containing y's objectKey via a probe fixture without annotations.
-func TestComputeMustAliasKeys_CopyAlias(t *testing.T) {
+// TestSSAFlowAliasCopyReassignAndNestedCall verifies copy alias matching,
+// reassignment exclusion, and nested-helper cast selection via ssaFlowAliasMatcher.
+func TestSSAFlowAliasCopyReassignAndNestedCall(t *testing.T) {
 	t.Parallel()
 
-	runAliasProbeAnalysis(t, "copyaliasprobe", func(pass *analysis.Pass, res *ssaResult) {
-		ssaFn, cast := probeAssignedCast(t, pass, res, "CopyAlias")
-		aliases := computeMustAliasKeys(pass, ssaFn, cast.pos)
-		assertAliasContains(t, aliases, "x", "y")
+	t.Run("copy alias matches Validate receiver", func(t *testing.T) {
+		t.Parallel()
+		runAliasProbeAnalysis(t, "copyaliasmatcher", func(pass *analysis.Pass, res *ssaResult) {
+			ssaFn, cast := probeAssignedCast(t, pass, res, "CopyAlias")
+			target := cast.target
+			target.flowAliases = newSSAFlowAliasMatcher(pass, ssaFn, cast.pos)
+			if target.flowAliases == nil {
+				t.Fatal("expected ssaFlowAliasMatcher for CopyAlias")
+			}
+			receiver := findValidateReceiverInFunc(t, findProbeFuncDecl(t, pass, "CopyAlias"))
+			if !target.matchesExpr(pass, receiver) {
+				t.Fatal("expected flow-alias target to match y.Validate receiver")
+			}
+		})
 	})
-}
 
-// TestComputeMustAliasKeys_Reassignment verifies that y := x; y = other
-// excludes y from the alias set.
-func TestComputeMustAliasKeys_Reassignment(t *testing.T) {
-	t.Parallel()
-
-	runAliasProbeAnalysis(t, "reassignprobe", func(pass *analysis.Pass, res *ssaResult) {
-		ssaFn, cast := probeAssignedCast(t, pass, res, "ReassignedAlias")
-		aliases := computeMustAliasKeys(pass, ssaFn, cast.pos)
-		assertAliasContains(t, aliases, "x")
-		assertAliasNotContains(t, aliases, "y")
+	t.Run("reassigned alias stays excluded", func(t *testing.T) {
+		t.Parallel()
+		runAliasProbeAnalysis(t, "reassignmatcher", func(pass *analysis.Pass, res *ssaResult) {
+			ssaFn, cast := probeAssignedCast(t, pass, res, "ReassignedAlias")
+			target := cast.target
+			target.flowAliases = newSSAFlowAliasMatcher(pass, ssaFn, cast.pos)
+			if target.flowAliases == nil {
+				t.Fatal("expected ssaFlowAliasMatcher for ReassignedAlias")
+			}
+			receiver := findValidateReceiverInFunc(t, findProbeFuncDecl(t, pass, "ReassignedAlias"))
+			if target.matchesExpr(pass, receiver) {
+				t.Fatal("expected reassigned alias receiver to stay excluded")
+			}
+		})
 	})
-}
 
-// TestComputeMustAliasKeys_NestedCallPrefersCast verifies that nested helper
-// calls inside the cast argument do not displace the actual conversion result.
-func TestComputeMustAliasKeys_NestedCallPrefersCast(t *testing.T) {
-	t.Parallel()
-
-	runAliasProbeAnalysis(t, "nestedcallprobe", func(pass *analysis.Pass, res *ssaResult) {
-		ssaFn, cast := probeAssignedCast(t, pass, res, "NestedCallAlias")
-		aliases := computeMustAliasKeys(pass, ssaFn, cast.pos)
-		assertAliasContains(t, aliases, "x", "y")
+	t.Run("nested helper prefers cast conversion", func(t *testing.T) {
+		t.Parallel()
+		runAliasProbeAnalysis(t, "nestedcallmatcher", func(pass *analysis.Pass, res *ssaResult) {
+			ssaFn, cast := probeAssignedCast(t, pass, res, "NestedCallAlias")
+			matcher := newSSAFlowAliasMatcher(pass, ssaFn, cast.pos)
+			if matcher == nil || matcher.castValue == nil {
+				t.Fatal("expected cast value for NestedCallAlias")
+			}
+			receiver := findValidateReceiverInFunc(t, findProbeFuncDecl(t, pass, "NestedCallAlias"))
+			if got := matcher.resolution(pass, receiver); got != protocolAliasMust {
+				t.Fatalf("NestedCallAlias resolution = %d, want must", got)
+			}
+		})
 	})
-}
 
-// TestComputeMustAliasKeys_OverflowReturnsNil verifies that very large alias
-// fanout disables alias tracking conservatively.
-func TestComputeMustAliasKeys_OverflowReturnsNil(t *testing.T) {
-	t.Parallel()
-
-	runAliasProbeAnalysis(t, "overflowprobe", func(pass *analysis.Pass, res *ssaResult) {
-		ssaFn, cast := probeAssignedCast(t, pass, res, "OverflowAlias")
-		if aliases := computeMustAliasKeys(pass, ssaFn, cast.pos); aliases != nil {
-			t.Fatalf("expected nil alias set once fanout exceeds %d, got %d entries", maxAliasSetSize, len(aliases))
-		}
-	})
-}
-
-// TestMatchesExprWithAliasSet verifies that alias-enriched cast targets match
-// alias receivers while reassigned aliases stay excluded.
-func TestMatchesExprWithAliasSet(t *testing.T) {
-	t.Parallel()
-
-	runAliasProbeAnalysis(t, "matchesexprprobe", func(pass *analysis.Pass, res *ssaResult) {
-		copySSAFn, copyCast := probeAssignedCast(t, pass, res, "CopyAlias")
-		copyTarget := enrichTargetWithSSAAlias(pass, copySSAFn, copyCast)
-		if len(copyTarget.aliasKeys) == 0 {
-			t.Fatal("expected alias-enriched target for CopyAlias")
-		}
-		copyReceiver := findValidateReceiverInFunc(t, findProbeFuncDecl(t, pass, "CopyAlias"))
-		if !copyTarget.matchesExpr(pass, copyReceiver) {
-			t.Fatal("expected alias-enriched target to match y.Validate receiver")
-		}
-
-		reassignSSAFn, reassignCast := probeAssignedCast(t, pass, res, "ReassignedAlias")
-		reassignTarget := enrichTargetWithSSAAlias(pass, reassignSSAFn, reassignCast)
-		reassignReceiver := findValidateReceiverInFunc(t, findProbeFuncDecl(t, pass, "ReassignedAlias"))
-		if reassignTarget.matchesExpr(pass, reassignReceiver) {
-			t.Fatal("expected reassigned alias receiver to stay excluded")
-		}
+	t.Run("high-fanout copy chain resolves cleanly via ssaFlowAliasMatcher", func(t *testing.T) {
+		t.Parallel()
+		runAliasProbeAnalysis(t, "overflowmatcher", func(pass *analysis.Pass, res *ssaResult) {
+			ssaFn, cast := probeAssignedCast(t, pass, res, "OverflowAlias")
+			matcher := newSSAFlowAliasMatcher(pass, ssaFn, cast.pos)
+			if matcher == nil {
+				t.Fatal("expected ssaFlowAliasMatcher for OverflowAlias")
+			}
+			receiver := findValidateReceiverInFunc(t, findProbeFuncDecl(t, pass, "OverflowAlias"))
+			if got := matcher.resolution(pass, receiver); got != protocolAliasMust {
+				t.Fatalf("OverflowAlias resolution = %d, want must", got)
+			}
+		})
 	})
 }
 
@@ -439,43 +432,4 @@ func findValidateReceiverInFunc(t *testing.T, fn *ast.FuncDecl) ast.Expr {
 		t.Fatalf("missing Validate() call in %s", fn.Name.Name)
 	}
 	return receiver
-}
-
-func assertAliasContains(t *testing.T, aliases ssaAliasSet, names ...string) {
-	t.Helper()
-
-	if len(aliases) == 0 {
-		t.Fatal("expected non-empty alias set")
-	}
-	for _, name := range names {
-		found := false
-		for key := range aliases {
-			if aliasTestContains(key, "|"+name+"|") {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("alias set missing %q: %#v", name, aliases)
-		}
-	}
-}
-
-func assertAliasNotContains(t *testing.T, aliases ssaAliasSet, name string) {
-	t.Helper()
-
-	for key := range aliases {
-		if aliasTestContains(key, "|"+name+"|") {
-			t.Fatalf("alias set unexpectedly contained %q: %#v", name, aliases)
-		}
-	}
-}
-
-func aliasTestContains(s, sub string) bool {
-	for i := range len(s) - len(sub) + 1 {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }

@@ -51,7 +51,6 @@ func ubvNonCallTargetIsUsedAtNode(
 	}
 	bindingTarget := target
 	bindingTarget.flowAliases = nil
-	bindingTarget.aliasKeys = nil
 	return isVarUseTargetWithoutCalls(pass, node, bindingTarget, syncLits, syncCalls, methodCalls)
 }
 

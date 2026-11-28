@@ -291,7 +291,9 @@ func protocolSSAInstrMayMutateReceiver(
 	switch typed := instr.(type) {
 	case *ssa.Store:
 		return protocolSSAAddrSharesReceiver(typed.Addr, recv) ||
-			protocolSSAAddrSharesReceiver(typed.Val, recv) && protocolSSAGlobalOrHeapAddr(typed.Addr)
+			(protocolValueMayCarryMutableIdentity(typed.Val) &&
+				protocolSSAAddrSharesReceiver(typed.Val, recv) &&
+				protocolSSAGlobalOrHeapAddr(typed.Addr))
 	case *ssa.MapUpdate:
 		return protocolSSAAddrSharesReceiver(typed.Map, recv)
 	case ssa.CallInstruction:
@@ -301,7 +303,15 @@ func protocolSSAInstrMayMutateReceiver(
 		if _, ok := protocolValidateReceiver(typed.Common()); ok {
 			return false
 		}
-		if _, isBuiltin := typed.Common().Value.(*ssa.Builtin); isBuiltin {
+		if builtin, isBuiltin := typed.Common().Value.(*ssa.Builtin); isBuiltin {
+			if builtin.Name() == "len" || builtin.Name() == "cap" {
+				return false
+			}
+			for _, arg := range typed.Common().Args {
+				if protocolSSAAddrSharesReceiver(arg, recv) || protocolSSASliceArgMayContainReceiver(arg, recv) {
+					return true
+				}
+			}
 			return false
 		}
 		if capturedByClosure {
@@ -385,7 +395,11 @@ func protocolSSAAddrDerivedFrom(candidate, root ssa.Value, seen map[ssa.Value]bo
 		}
 	case *ssa.FieldAddr:
 		return protocolSSAAddrDerivedFrom(typed.X, root, seen)
+	case *ssa.Field:
+		return protocolSSAAddrDerivedFrom(typed.X, root, seen)
 	case *ssa.IndexAddr:
+		return protocolSSAAddrDerivedFrom(typed.X, root, seen)
+	case *ssa.Slice:
 		return protocolSSAAddrDerivedFrom(typed.X, root, seen)
 	case *ssa.ChangeType:
 		return protocolSSAAddrDerivedFrom(typed.X, root, seen)
@@ -398,10 +412,10 @@ func protocolSSAAddrDerivedFrom(candidate, root ssa.Value, seen map[ssa.Value]bo
 			if protocolSSAAddrDerivedFrom(typed.X, root, seen) {
 				return true
 			}
-			if alloc, ok := typed.X.(*ssa.Alloc); ok && alloc.Referrers() != nil {
-				for _, ref := range *alloc.Referrers() {
+			if typed.X != nil && typed.X.Referrers() != nil {
+				for _, ref := range *typed.X.Referrers() {
 					store, isStore := ref.(*ssa.Store)
-					if isStore && store.Addr == alloc &&
+					if isStore && store.Addr == typed.X &&
 						protocolSSAAddrDerivedFrom(store.Val, root, maps.Clone(seen)) {
 						return true
 					}

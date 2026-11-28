@@ -216,20 +216,20 @@ make check-goplint-exceptions
 Important implementation surfaces:
 
 - `goplint/protocol_domain.go`: protocol states, joins, and outcomes;
-- `goplint/protocol_identity.go` and `protocol_alias_analysis.go`: SSA/object
-  identity and alias tracking;
+- `goplint/protocol_identity.go`, `protocol_alias_analysis.go`, `protocol_alias_snapshot.go`, and `protocol_alias_matcher.go`: SSA/object identity, nested struct propagation, and alias matching;
 - `goplint/protocol_validation_program.go` and `protocol_validation_guards.go`:
   conditional validation effects and error-guard helpers;
 - `goplint/protocol_procedure_index.go` and `cfa_call_events.go`: function and
   closure procedures plus unique ordered SSA call events;
-- `goplint/cfa_interproc_graph.go`, `cfa_ifds_solver.go`, and
+- `goplint/cfa_interproc_graph.go`, `cfa_interproc_cfg_graph.go`, `cfa_ifds_solver.go`, and
   `constructor_deferred.go`: canonical supergraph, tabulation, and LIFO
   deferred effects;
-- `goplint/cfa_ssa_constraints.go` and `cfa_refinement.go`: checked witness
-  feasibility and refinement;
-- `goplint/protocol_summary_fact.go` and `protocol_summary_conditional.go`: v5
-  cross-package summaries bound to the exact package, function/receiver
-  identity, signature slots, ordered effects, and conditional result relation;
+- `goplint/cfa_ssa_constraints.go`, `protocol_ssa_predicates.go`, and `cfa_refinement.go`:
+  checked witness feasibility, direct SSA branch predicates, and refinement;
+- `goplint/protocol_summary_fact.go`, `protocol_summary_ssa.go`, `protocol_summary_ssa_helpers.go`, and `protocol_summary_conditional.go`:
+  v5 cross-package summaries (straight-line AST and branching SSA) bound to the
+  exact package, function/receiver identity, signature slots, ordered effects,
+  and conditional result relation;
 - `goplint/semantic_catalog_registry.go`: owner registry and catalog checks;
 - `goplint/semantic_spec_oracle_test.go`: behavioral historical oracles;
 - `goplint/protocol_oracle_generated_test.go`: supporting solver-core bounded

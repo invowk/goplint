@@ -284,7 +284,17 @@ func buildCompleteProtocolSummaryFact(
 	}
 
 	declaration := findFuncDeclForObjectWithSSA(pass, ssaRes, function)
-	if declaration == nil || declaration.Body == nil || !protocolSummaryBodyIsStraightLine(declaration.Body) {
+	if declaration == nil || declaration.Body == nil {
+		if len(slots) > 0 {
+			fact.Effects = nil
+			fact.Complete = false
+		} else if len(fact.Effects) == 0 {
+			fact.Complete = false
+		}
+		return fact
+	}
+	straightLine := protocolSummaryBodyIsStraightLine(declaration.Body)
+	if !straightLine && !ssaFunctionEligibleForBranchingSummary(declaration.Body, ssaFunction) {
 		if len(slots) > 0 {
 			fact.Effects = nil
 			fact.Complete = false
@@ -294,12 +304,23 @@ func buildCompleteProtocolSummaryFact(
 		return fact
 	}
 	for _, slot := range slots {
-		effects, complete := buildStraightLineProtocolSummaryForSlot(
-			pass,
-			declaration,
-			slot,
-			inputEffects,
-		)
+		var effects []ProtocolSummaryEffectFact
+		var complete bool
+		if straightLine {
+			effects, complete = buildStraightLineProtocolSummaryForSlot(
+				pass,
+				declaration,
+				slot,
+				inputEffects,
+			)
+		} else {
+			effects, complete = buildBranchingSSAProtocolSummaryForSlot(
+				pass,
+				ssaRes,
+				ssaFunction,
+				slot,
+			)
+		}
 		if !complete {
 			fact.Complete = false
 			fact.Effects = nil
@@ -534,6 +555,9 @@ func buildProtocolSummaryFact(packagePath, functionName string, fn *ssa.Function
 	}
 	interner := newProtocolIdentityInterner()
 	for _, invocation := range collectProtocolValidationInvocations(fn, interner) {
+		if protocolSSAReceiverMutatedAfterCall(fn, invocation.Call, invocation.Receiver) {
+			continue
+		}
 		for resultSlot := range fn.Signature.Results().Len() {
 			directError := protocolFunctionAlwaysReturnsValueFromSlot(fn, invocation.Result, resultSlot)
 			if targetKind, targetSlot, ok := protocolSummaryInputSlot(fn, invocation.Receiver); ok && directError {

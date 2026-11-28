@@ -347,7 +347,7 @@ func ReassignedVariable(a, b string) { // want `parameter "a" of cfa_castvalidat
 
 // AliasReboundAfterValidation remains safe because the alias still denotes x
 // at the checked validation call. Its later rebind must not erase that proof.
-func AliasReboundAfterValidation(raw string, replacement CommandName) error { // want `parameter "raw" of cfa_castvalidation\.AliasReboundAfterValidation uses primitive type string`
+func AliasReboundAfterValidation(raw string, replacement CommandName) error { // want AliasReboundAfterValidation:"protocol-summary:v5:cfa_castvalidation:cfa_castvalidation.AliasReboundAfterValidation:1" `parameter "raw" of cfa_castvalidation\.AliasReboundAfterValidation uses primitive type string`
 	x := CommandName(raw)
 	alias := x
 	if err := alias.Validate(); err != nil {
@@ -360,7 +360,7 @@ func AliasReboundAfterValidation(raw string, replacement CommandName) error { //
 
 // AliasReboundBeforeValidation does not validate x because alias denotes the
 // replacement by the time Validate is called.
-func AliasReboundBeforeValidation(raw string, replacement CommandName) error { // want `parameter "raw" of cfa_castvalidation\.AliasReboundBeforeValidation uses primitive type string`
+func AliasReboundBeforeValidation(raw string, replacement CommandName) error { // want AliasReboundBeforeValidation:"protocol-summary:v5:cfa_castvalidation:cfa_castvalidation.AliasReboundBeforeValidation:1" `parameter "raw" of cfa_castvalidation\.AliasReboundBeforeValidation uses primitive type string`
 	x := CommandName(raw) // want `type conversion to CommandName from non-constant without Validate\(\) check`
 	alias := x
 	alias = replacement
